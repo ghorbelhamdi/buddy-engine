@@ -1,0 +1,26 @@
+#!/bin/sh
+# Small-format and arithmetic tests, no model files required.
+set -eu
+cd "$(dirname "$0")/.."
+set -- -std=c++20 -O3 -Wall -Wextra -Wpedantic -pthread
+if [ "${VULKAN:-0}" = 1 ]; then set -- "$@" -DBUDDY_VULKAN; fi
+if [ "${DOTPROD:-0}" = 1 ]; then set -- "$@" -march=armv8.2-a+dotprod; fi
+for name in packed projections benchmark cache context mtp prefix thermal; do
+    "${CXX:-c++}" "$@" "tests/$name.cpp" -ldl -o "build/$name"
+done
+if [ "${DOTPROD:-0}" = 1 ]; then
+    "${CXX:-c++}" "$@" -fno-strict-aliasing tests/hexagon.cpp -ldl -o build/hexagon
+    "${CXX:-c++}" "$@" tests/gguf_dot.cpp -ldl -o build/gguf_dot
+    "${CXX:-c++}" "$@" tests/pairs.cpp -ldl -o build/pairs
+fi
+if [ "${VULKAN:-0}" = 1 ]; then
+    "${CXX:-c++}" "$@" tests/vulkan_output.cpp -ldl -o build/vulkan_output
+fi
+build/packed
+build/context
+build/thermal
+python3 tests/format.py
+if [ "${SERVER:-0}" = 1 ]; then
+    "${CXX:-c++}" "$@" -O1 tests/api.cpp build/http.o build/httplib.o -ldl -o build/api
+    python3 tests/server.py
+fi

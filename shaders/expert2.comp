@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// y = W x for 2-bit symmetric blocks of 64 weights (levels {-3,-1,1,3} * scale).
+// GPU layout (repacked from BME1 at load): codes[row*blocks + b] is a uvec4 holding the 64 codes of block b,
+// channel c of the block in word c/16, byte (c%16)/4, bits 2*(c%4); scales[row*blocks + b] is a float.
+// 64 lanes per workgroup = 4 rows x 16 lanes; x is staged once per workgroup in shared memory.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Codes { uvec4 codes[]; };
+layout(set=0,binding=1,std430) readonly buffer Scales { float scales[]; };
+layout(set=0,binding=2,std430) readonly buffer X { vec4 x[]; };
+layout(set=0,binding=3,std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; } p;   // blocks = cols / 64 (cols <= 4096)
+shared vec4 xs[1024];
+shared float red[64];
+
+float word16(uint word, uint base) {
+    float s = 0.0;
+    for (uint i = 0u; i < 4u; i++) {
+        uint v = word >> (8u * i);
+        vec4 w = vec4(float(v & 3u), float((v >> 2u) & 3u), float((v >> 4u) & 3u), float((v >> 6u) & 3u)) * 2.0 - 3.0;
+        s += dot(w, xs[base + i]);
+    }
+    return s;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    for (uint i = lane; i < p.blocks * 16u; i += 64u) xs[i] = x[i];
+    barrier();
+    uint row = gl_WorkGroupID.x * 4u + lane / 16u;
+    uint l = lane % 16u;
+    float acc = 0.0;
+    if (row < p.rows) {
+        for (uint b = l; b < p.blocks; b += 16u) {
+            uvec4 c = codes[row * p.blocks + b];
+            uint base = b * 16u;
+            float s = word16(c.x, base) + word16(c.y, base + 4u) + word16(c.z, base + 8u) + word16(c.w, base + 12u);
+            acc += s * scales[row * p.blocks + b];
+        }
+    }
+    red[lane] = acc;
+    barrier();
+    for (uint step = 8u; step > 0u; step >>= 1u) {
+        if (l < step) red[lane] += red[lane + step];
+        barrier();
+    }
+    if (l == 0u && row < p.rows) y[row] = red[lane];
+}

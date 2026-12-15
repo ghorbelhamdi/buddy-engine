@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+// h[slot][r] = up_r(x) * silu(gate_r(x)) for every routed (column, expert) slot. Grid: x = rows / 4, y = slot.
+// T[slot*4 + 0..2] gate/up/down addresses, T[slot*4 + 3] = (input column, coefficient bits). X is int8 per column, natural order,
+// XS[col*blocks + b] scale and XSUM[col*blocks + b] sum of the int8s of block b.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Tb { uvec2 T[]; };   // per slot: (chunk, word) of gate, up, down, then (col, coeff bits)
+layout(set=0,binding=1,std430) readonly buffer Unused { uint U[]; };
+layout(set=0,binding=2,std430) readonly buffer Xb { uint X[]; };
+layout(set=0,binding=3,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=4,std430) readonly buffer XSUMb { int XSUM[]; };
+layout(set=0,binding=5,std430) writeonly buffer Hb { float H[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; } p;   // rows 512, blocks 32 (2048 / 64)
+shared uint sx[512];
+shared float red_g[64], red_u[64];
+#define XQ_AT(i) sx[i]
+#include "moe_common_arr.glsl"
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = gl_WorkGroupID.y;
+    uint col = T[slot * 4u + 3u].x;
+    uvec2 gm = T[slot * 4u], um = T[slot * 4u + 1u];
+    for (uint i = lane; i < p.blocks * 16u; i += 64u) sx[i] = X[col * p.blocks * 16u + i];
+    barrier();
+    uint row = gl_WorkGroupID.x * 4u + lane / 16u, l = lane % 16u;
+    float g = 0.0, u = 0.0;
+    uint gb = gm.y + row * p.blocks * 5u, ub = um.y + row * p.blocks * 5u;
+    for (uint b = l; b < p.blocks; b += 16u) {
+        float xs = XS[col * p.blocks + b];
+        int xsum = XSUM[col * p.blocks + b];
+        g += float(2 * block_dot(gm.x, gb + b * 5u, b * 16u) - 3 * xsum) * (block_scale(gm.x, gb + b * 5u) * xs);
+        u += float(2 * block_dot(um.x, ub + b * 5u, b * 16u) - 3 * xsum) * (block_scale(um.x, ub + b * 5u) * xs);
+    }
+    red_g[lane] = g; red_u[lane] = u;
+    barrier();
+    for (uint step = 8u; step > 0u; step >>= 1u) {
+        if (l < step) { red_g[lane] += red_g[lane + step]; red_u[lane] += red_u[lane + step]; }
+        barrier();
+    }
+    if (l == 0u && row < p.rows) {
+        float gv = red_g[lane];
+        H[slot * p.rows + row] = red_u[lane] * (gv / (1.0 + exp(-gv)));
+    }
+}

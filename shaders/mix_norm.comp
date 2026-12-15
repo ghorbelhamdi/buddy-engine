@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Stream mixing, step 1 (32 workgroups per column): RMS-normalize the 4 residual streams (2048 each) with the
+// 8192-wide weight, keep the floats (N) and quantize them to int8 per 32 for the Q8_0 down projection
+// (scale = absmax / 127, round half away from zero, as gguf_dot::quantize).
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Sb { float S[]; };      // streams [col][8192]
+layout(set=0,binding=1,std430) readonly buffer Wb { float Wn[]; };     // norm weight [8192]
+layout(set=0,binding=2,std430) writeonly buffer Nb { float N[]; };     // normalized [col][8192]
+layout(set=0,binding=3,std430) writeonly buffer Qb { uint Q[]; };      // int8 [col][8192] packed 4 per word
+layout(set=0,binding=4,std430) writeonly buffer QSb { float QS[]; };   // per 32 [col][256]
+layout(set=0,binding=5,std430) writeonly buffer QSUMb { int QSUM[]; };
+shared float part[64];
+shared float inv;
+shared float peak[256];
+shared int qv[256];
+void main() {
+    // workgroup w (grid x = 32 per column, grid y = column) normalizes and quantizes values 256 w .. 256 w + 255,
+    // all in stream segment s = w / 8. Lanes 0..63 compute that segment's RMS exactly as the single-workgroup
+    // version did (strided sums, tree from 32), so results are unchanged.
+    uint lane = gl_LocalInvocationID.x, w = gl_WorkGroupID.x, col = gl_WorkGroupID.y;
+    uint base = col * 8192u, seg = w / 8u;
+    if (lane < 64u) {
+        float ss = 0.0;
+        for (uint i = lane; i < 2048u; i += 64u) { float v = S[base + seg * 2048u + i]; ss += v * v; }
+        part[lane] = ss;
+    }
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) { if (lane < step) part[lane] += part[lane + step]; barrier(); }
+    if (lane == 0u) inv = 1.0 / sqrt(part[0] / 2048.0 + 1e-6);
+    barrier();
+    uint i = w * 256u + lane, g = i / 32u, k = lane % 32u;
+    float v = S[base + i] * inv * Wn[i];
+    N[base + i] = v;
+    peak[lane] = abs(v);
+    barrier();
+    for (uint step = 16u; step > 0u; step >>= 1u) { if (k < step) peak[lane] = max(peak[lane], peak[lane + step]); barrier(); }
+    float d = peak[lane - k] / 127.0;
+    int q = d > 0.0 ? int(clamp(sign(v) * floor(abs(v) / d + 0.5), -127.0, 127.0)) : 0;
+    qv[lane] = q;
+    barrier();
+    if (k < 8u) {
+        uint o = lane - k + 4u * k;
+        Q[(base + g * 32u) / 4u + k] = (uint(qv[o]) & 255u) | ((uint(qv[o + 1u]) & 255u) << 8u) | ((uint(qv[o + 2u]) & 255u) << 16u) | ((uint(qv[o + 3u]) & 255u) << 24u);
+    }
+    if (k == 0u) {
+        int sum = 0;
+        for (uint j = 0u; j < 32u; j++) sum += qv[lane + j];
+        QS[col * 256u + g] = d; QSUM[col * 256u + g] = sum;
+    }
+}

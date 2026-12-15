@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Full attention, step 2a (split keys): workgroup (query head h, chunk c of 128 visible keys; grid y may exceed the
+// chunk count, extra workgroups return). Each subgroup scores
+// whole keys (lanes across the 256 dims, subgroupAdd), then the chunk's max m, sum l = sum exp(s - m) and partial
+// output o[d] = sum exp(s - m) V[d] go to scratch for attn_merge. Query head h reads key/value head h / 8.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer QGb { float QG[]; };
+layout(set=0,binding=1,std430) readonly buffer KCb { float KC[]; };
+layout(set=0,binding=2,std430) readonly buffer VCb { float VC[]; };
+layout(set=0,binding=3,std430) readonly buffer SLb { uint SEL[]; };
+layout(set=0,binding=4,std430) writeonly buffer PRb { float PART[]; };  // [16][chunks][258]: m, l, o[256]
+layout(set=0,binding=5,std430) readonly buffer TOKb { uint TOK[]; };   // per column {pos, n, sel, chunks} (host-written)
+layout(push_constant) uniform PC { uint col0; } pcb;
+#define PCOL (pcb.col0 + gl_WorkGroupID.z)   // the column: a prompt batch dispatches all its columns at once (grid z)
+shared float q[256];
+shared float s[128];
+shared uint rows[128];
+shared float red[256];
+void main() {
+    uint h = gl_WorkGroupID.x, c = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x, base = (h / 8u) * 256u;
+    uint n = TOK[PCOL * 4u + 1u], sel = TOK[PCOL * 4u + 2u], chunks = TOK[PCOL * 4u + 3u], qo = PCOL * 8192u;
+    if (c >= chunks) return;   // the grid covers the whole window; chunks past the visible keys do nothing
+    uint first = c * 128u, count = min(128u, n - first);
+    q[lane] = QG[qo + h * 512u + lane];
+    if (lane < count) rows[lane] = (sel != 0u ? SEL[PCOL * 2056u + first + lane] : first + lane) * 512u + base;
+    barrier();
+    for (uint j = gl_SubgroupID; j < count; j += gl_NumSubgroups) {
+        float a = 0.0;
+        for (uint d = gl_SubgroupInvocationID; d < 256u; d += gl_SubgroupSize) a += q[d] * KC[rows[j] + d];
+        a = subgroupAdd(a);
+        if (subgroupElect()) s[j] = a / 16.0;
+    }
+    barrier();
+    red[lane] = lane < count ? s[lane] : -3.0e38;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) { if (lane < st) red[lane] = max(red[lane], red[lane + st]); barrier(); }
+    float m = red[0];
+    barrier();
+    if (lane < count) s[lane] = exp(s[lane] - m);
+    barrier();
+    red[lane] = lane < count ? s[lane] : 0.0;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) { if (lane < st) red[lane] += red[lane + st]; barrier(); }
+    float o = 0.0;
+    for (uint j = 0u; j < count; j++) o += s[j] * VC[rows[j] + lane];
+    uint out0 = ((PCOL * 16u + h) * 17u + c) * 258u;   // [col][head][17 chunks: 2051 keys at most]
+    PART[out0 + 2u + lane] = o;
+    if (lane == 0u) { PART[out0] = m; PART[out0 + 1u] = red[0]; }
+}

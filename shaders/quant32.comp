@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// int8 per group of 32 (scale absmax/127, round half away from zero) of a float vector; one lane per group.
+// Optional input scaling (push constant mul, e.g. the shared expert gate).
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Ib { float I[]; };
+layout(set=0,binding=1,std430) writeonly buffer Qb { uint Q[]; };
+layout(set=0,binding=2,std430) writeonly buffer QSb { float QS[]; };
+layout(set=0,binding=3,std430) writeonly buffer QSUMb { int QSUM[]; };
+layout(push_constant) uniform P { uint groups; } p;
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= p.groups) return;
+    float peak = 0.0;
+    for (uint k = 0u; k < 32u; k++) peak = max(peak, abs(I[g * 32u + k]));
+    float d = peak / 127.0;
+    int sum = 0;
+    for (uint w = 0u; w < 8u; w++) {
+        uint packed = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            float v = I[g * 32u + w * 4u + k];
+            int q = d > 0.0 ? int(clamp(sign(v) * floor(abs(v) / d + 0.5), -127.0, 127.0)) : 0;
+            sum += q; packed |= (uint(q) & 255u) << (8u * k);
+        }
+        Q[g * 8u + w] = packed;
+    }
+    QS[g] = d; QSUM[g] = sum;
+}

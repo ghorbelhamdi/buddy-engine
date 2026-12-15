@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// y[col][r] = sum over the column's slots, in rank order, of coefficient * part[slot][r] (moe_down_one), the same
+// float operations in the same order as moe_down_sw. Slots of one column are contiguous: S[col*2] first, S[col*2+1]
+// count. T[slot*4 + 3].y coefficient bits.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Tb { uvec2 T[]; };
+layout(set=0,binding=1,std430) readonly buffer Sb { uint S[]; };
+layout(set=0,binding=2,std430) readonly buffer Pb { float PART[]; };
+layout(set=0,binding=3,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; uint col; } p;
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    uint first = S[p.col * 2u], count = S[p.col * 2u + 1u];
+    float total = 0.0;
+    for (uint s = first; s < first + count; s++) total += uintBitsToFloat(T[s * 4u + 3u].y) * PART[s * p.rows + row];
+    Y[p.col * p.rows + row] = total;
+}

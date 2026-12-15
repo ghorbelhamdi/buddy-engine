@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Full attention, step 1 for one token at position pos (Reference::append_kv + the query half of attention):
+//   workgroups 0..15: query head h: RMS norm of QG[512h .. +256] with wq, rotary on the first 64 dims, in place;
+//   workgroups 16..17: key head: RMS norm with wk, rotary, written to the key cache at pos; value copied to the cache;
+//   workgroup 18: indexer key: pending += raw; every 4th position: pending / 4, RMS norm with wi, rotary at pos - 3,
+//   appended to the pooled keys, pending cleared.
+// Token parameters and rotary tables (ROPE[col*128 ..]) come from the host (ROPE[0..31] cos, [32..63] sin at pos; [64..127] at pos - 3) so they match the CPU.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) buffer QGb { float QG[]; };              // [8192] query + gate
+layout(set=0,binding=1,std430) readonly buffer Kb { float KN[]; };      // [512] new key
+layout(set=0,binding=2,std430) readonly buffer Vb { float VN[]; };      // [512] new value
+layout(set=0,binding=3,std430) readonly buffer Rb { float RAW[]; };     // [128] indexer key
+layout(set=0,binding=4,std430) readonly buffer Wb { float NW[]; };      // wq[256], wk[256], wi[128]
+layout(set=0,binding=5,std430) readonly buffer ROb { float ROPE[]; };   // [128]
+layout(set=0,binding=6,std430) buffer KCb { float KC[]; };              // key cache [ctx][512]
+layout(set=0,binding=7,std430) buffer VCb { float VC[]; };              // value cache [ctx][512]
+layout(set=0,binding=8,std430) buffer IPb { float PEND[]; };            // [128]
+layout(set=0,binding=9,std430) buffer IXb { float POOL[]; };            // pooled keys [ctx/4][128]
+layout(set=0,binding=10,std430) readonly buffer TOKb { uint TOK[]; };   // per column {pos, n, sel, chunks} (host-written)
+layout(push_constant) uniform PC { uint col; } pc;   // column: QG/KN/VN/RAW/ROPE/TOK offsets (2-column verification)
+shared float red[256];
+shared float vals[256];
+float rms(float v, uint lane, uint n) {   // 1 / sqrt(mean(v^2) + 1e-6) over the first n lanes
+    red[lane] = lane < n ? v * v : 0.0;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) { if (lane < s) red[lane] += red[lane + s]; barrier(); }
+    float r = 1.0 / sqrt(red[0] / float(n) + 1e-6);
+    barrier();
+    return r;
+}
+float rotate(float v, uint lane, uint table) {   // v holds this lane's value; all lanes call
+    vals[lane] = v;
+    barrier();
+    float o = v;
+    if (lane < 32u) o = vals[lane] * ROPE[table + lane] - vals[lane + 32u] * ROPE[table + 32u + lane];
+    else if (lane < 64u) o = vals[lane - 32u] * ROPE[table + 32u + lane - 32u] + vals[lane] * ROPE[table + lane - 32u];
+    barrier();
+    return o;
+}
+void main() {
+    uint wg = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x, c = pc.col, pos = TOK[c * 4u];
+    uint qo = c * 8192u, ko = c * 512u, ro = c * 128u;
+    if (wg < 16u) {
+        float v = QG[qo + wg * 512u + lane];
+        v = v * rms(v, lane, 256u) * NW[lane];
+        QG[qo + wg * 512u + lane] = rotate(v, lane, ro);
+    } else if (wg < 18u) {
+        uint h = wg - 16u;
+        float v = KN[ko + h * 256u + lane];
+        v = v * rms(v, lane, 256u) * NW[256u + lane];
+        KC[pos * 512u + h * 256u + lane] = rotate(v, lane, ro);
+        VC[pos * 512u + h * 256u + lane] = VN[ko + h * 256u + lane];
+    } else {
+        float v = lane < 128u ? PEND[lane] + RAW[ro + lane] : 0.0;
+        if (((pos + 1u) & 3u) != 0u) { if (lane < 128u) PEND[lane] = v; return; }
+        v /= 4.0;
+        v = v * rms(v, lane, 128u) * (lane < 128u ? NW[512u + lane] : 0.0);
+        v = rotate(v, lane, ro + 64u);
+        if (lane < 128u) { POOL[(pos / 4u) * 128u + lane] = v; PEND[lane] = 0.0; }
+    }
+}

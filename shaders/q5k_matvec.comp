@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// y = W x for GGML Q5_K rows read in place (176 bytes per 256 weights: f16 d, f16 dmin, 12 bytes of 6-bit
+// sub-block scales and minimums, 32 bytes of high bits (bit g of byte l = 5th bit of channel l of group g), 128 bytes
+// of low 4-bit codes). As Q4_K with q = low | high << 4, q in 0..31; ((qh_word >> g) & 0x01010101) << 4 adds the
+// high bits of 4 consecutive channels. Group g (32 weights) has scale d*sc_g and offset
+// dmin*m_g: w = d*sc_g*q - dmin*m_g, q in 0..15. Codes of groups 2j and 2j+1 share 32 bytes: low nibbles are group
+// 2j, high nibbles group 2j+1, each in channel order, so (word & 0x0F0F0F0F) and ((word >> 4) & 0x0F0F0F0F) pair with
+// int8 activations in natural order. Activations are int8 per group of 32 (scale XS[g], sum XSUM[g]).
+// lpr lanes per row (push constant: 16 for wide rows, 4 when a row is one block), 64 / lpr rows per workgroup; a lane
+// takes (block, group pair) units.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { uint W[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { uint X[]; };
+layout(set=0,binding=0,std430) readonly buffer W4b { uvec4 W4[]; };   // the same buffers read 16 bytes at a time
+layout(set=0,binding=1,std430) readonly buffer X4b { uvec4 X4[]; };
+layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=3,std430) readonly buffer XSUMb { int XSUM[]; };
+layout(set=0,binding=4,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint lpr; uint ncols; uint ystride; uint row0; uint yoff; uint xoff; uint soff; } p;
+// row0: first weight row (an expert inside a stacked tensor); yoff/xoff/soff: offsets of y, x (words) and x scales
+// blocks = cols / 256 (at most 16 with shared staging: 4096 columns per column); lpr lanes per row (4, 8, 16); ncols (1 or 2) columns per weight read: x of column c at
+// X[c * blocks * 64], scales and sums at [c * blocks * 8], y at Y[c * ystride].
+#ifndef NC
+#define NC 1          // columns, fixed at compile time (spv_*_matvec and spv_*_matvec2): a run-time column loop
+#endif                // doubled shared memory and spilled registers, slowing the 1-column case by ~50%
+#ifdef XGLOBAL
+#define SX(i) X[p.xoff + (i)]   // activations read through the caches (no shared staging: occupancy)
+#else
+shared uint sx[NC * 1024];   // up to 4096 int8 activations per column
+#define SX(i) sx[i]
+#endif
+shared float red[NC][64];
+
+uint byte_at(uint base_word, uint i) { return (W[base_word + i / 4u] >> (8u * (i % 4u))) & 255u; }
+uint sbyte(uvec4 h, uint i) { uint w = i < 4u ? h.y : i < 8u ? h.z : h.w; return (w >> (8u * (i % 4u))) & 255u; }   // scale byte i of a block head
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+#ifndef XGLOBAL
+    for (uint i = lane; i < NC * p.blocks * 64u; i += 64u) sx[i] = X[p.xoff + i];
+    barrier();
+#endif
+    uint lpr = p.lpr, row = gl_WorkGroupID.x * (64u / lpr) + lane / lpr, l = lane % lpr;
+    float acc[NC];
+    [[unroll]] for (uint c = 0u; c < NC; c++) acc[c] = 0.0;
+    if (row < p.rows) {
+        uint units = p.blocks * 4u;
+        for (uint u = l; u < units; u += lpr) {
+            uint b = u / 4u, j = u % 4u;
+            uint base = ((p.row0 + row) * p.blocks + b) * 44u;          // 176 bytes = 44 words
+            uvec4 head = W4[base / 4u];                     // d/dmin, then the 12 scale bytes
+            vec2 dm = unpackHalf2x16(head.x);                            // 12 scale bytes at byte 4
+            uint g0 = 2u * j, g1 = g0 + 1u;
+            uint s0, m0, s1, m1;
+            if (g0 < 4u) { s0 = sbyte(head, g0) & 63u; m0 = sbyte(head, g0 + 4u) & 63u; }
+            else { s0 = (sbyte(head, g0 + 4u) & 15u) | ((sbyte(head, g0 - 4u) >> 6u) << 4u);
+                   m0 = (sbyte(head, g0 + 4u) >> 4u) | ((sbyte(head, g0) >> 6u) << 4u); }
+            if (g1 < 4u) { s1 = sbyte(head, g1) & 63u; m1 = sbyte(head, g1 + 4u) & 63u; }
+            else { s1 = (sbyte(head, g1 + 4u) & 15u) | ((sbyte(head, g1 - 4u) >> 6u) << 4u);
+                   m1 = (sbyte(head, g1 + 4u) >> 4u) | ((sbyte(head, g1) >> 6u) << 4u); }
+            uint qw = base + 12u + 8u * j;                   // 32 code bytes of this pair = 8 words (after 16 + 32 bytes)
+            uint hw = base + 4u;                             // 32 high-bit bytes = 8 words
+            uint xg0 = (b * 256u + g0 * 32u) / 4u, xg1 = xg0 + 8u;
+            int d0[NC], d1[NC];
+            [[unroll]] for (uint c = 0u; c < NC; c++) { d0[c] = 0; d1[c] = 0; }
+#ifdef XGLOBAL
+            // codes, high bits and activations 16 bytes a load (all at multiples of 4 words)
+            uvec4 wa = W4[qw / 4u], wb = W4[qw / 4u + 1u], ha = W4[hw / 4u], hb4 = W4[hw / 4u + 1u];
+            uint ws[8] = uint[8](wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w);
+            uint hs[8] = uint[8](ha.x, ha.y, ha.z, ha.w, hb4.x, hb4.y, hb4.z, hb4.w);
+            uint a0s[8], a1s[8];
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                a0s[k] = (ws[k] & 0x0F0F0F0Fu) | (((hs[k] >> g0) & 0x01010101u) << 4u);
+                a1s[k] = ((ws[k] >> 4u) & 0x0F0F0F0Fu) | (((hs[k] >> g1) & 0x01010101u) << 4u);
+            }
+            [[unroll]] for (uint c = 0u; c < NC; c++) {
+                uint xo = (p.xoff + c * p.blocks * 64u) / 4u;
+                uvec4 x0a = X4[xo + xg0 / 4u], x0b = X4[xo + xg0 / 4u + 1u], x1a = X4[xo + xg1 / 4u], x1b = X4[xo + xg1 / 4u + 1u];
+                uint x0[8] = uint[8](x0a.x, x0a.y, x0a.z, x0a.w, x0b.x, x0b.y, x0b.z, x0b.w);
+                uint x1[8] = uint[8](x1a.x, x1a.y, x1a.z, x1a.w, x1b.x, x1b.y, x1b.z, x1b.w);
+                [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                    d0[c] += dotPacked4x8EXT(int(a0s[k]), int(x0[k]));
+                    d1[c] += dotPacked4x8EXT(int(a1s[k]), int(x1[k]));
+                }
+            }
+#else
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                uint w = W[qw + k], hb = W[hw + k];
+                uint a0 = (w & 0x0F0F0F0Fu) | (((hb >> g0) & 0x01010101u) << 4u);
+                uint a1 = ((w >> 4u) & 0x0F0F0F0Fu) | (((hb >> g1) & 0x01010101u) << 4u);
+                [[unroll]] for (uint c = 0u; c < NC; c++) {
+                    d0[c] += dotPacked4x8EXT(int(a0), int(SX(c * p.blocks * 64u + xg0 + k)));
+                    d1[c] += dotPacked4x8EXT(int(a1), int(SX(c * p.blocks * 64u + xg1 + k)));
+                }
+            }
+#endif
+            [[unroll]] for (uint c = 0u; c < NC; c++) {
+                uint G0 = p.soff + c * p.blocks * 8u + b * 8u + g0, G1 = G0 + 1u;
+                acc[c] += XS[G0] * (dm.x * float(s0) * float(d0[c]) - dm.y * float(m0) * float(XSUM[G0]));
+                acc[c] += XS[G1] * (dm.x * float(s1) * float(d1[c]) - dm.y * float(m1) * float(XSUM[G1]));
+            }
+        }
+    }
+    [[unroll]] for (uint c = 0u; c < NC; c++) red[c][lane] = acc[c];
+    barrier();
+    for (uint step = lpr / 2u; step > 0u; step >>= 1u) {
+        if (l < step) [[unroll]] for (uint c = 0u; c < NC; c++) red[c][lane] += red[c][lane + step];
+        barrier();
+    }
+    if (l == 0u && row < p.rows) [[unroll]] for (uint c = 0u; c < NC; c++) Y[p.yoff + c * p.ystride + row] = red[c][lane];
+}

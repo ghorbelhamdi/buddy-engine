@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+// h[slot][r] = up_r(x) * silu(gate_r(x)) for one routed (column, expert) slot per dispatch (push constant), its cache
+// chunk at the single binding W: a shader that may read any of 16 bindings runs 3x slower on Adreno 750. Grid x = rows / 4.
+// T[slot*4 + 0..2] gate/up/down addresses, T[slot*4 + 3] = (input column, coefficient bits). X is int8 per column, natural order,
+// XS[col*blocks + b] scale and XSUM[col*blocks + b] sum of the int8s of block b.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Tb { uvec2 T[]; };   // per slot: (chunk, word) of gate, up, down, then (col, coeff bits)
+layout(set=0,binding=1,std430) readonly buffer Unused { uint U[]; };
+layout(set=0,binding=2,std430) readonly buffer Xb { uint X[]; };
+layout(set=0,binding=3,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=4,std430) readonly buffer XSUMb { int XSUM[]; };
+layout(set=0,binding=5,std430) writeonly buffer Hb { float H[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint slot; uint partner; } p;   // partner: slot of the same expert
+// for the other column (computed here too: the weights are fetched once), or 0xFFFFFFFF   // rows 512, blocks 32 (2048 / 64)
+#ifndef LPR
+#define LPR 16u   // lanes per row (16, 8 or 4): fewer lanes do more blocks each and combine in fewer steps
+#endif
+shared uint sx[1024];
+shared float red_g[64], red_u[64], red_g2[64], red_u2[64];
+#define XQ_AT(i) sx[i]
+layout(set=0,binding=6,std430) readonly buffer Wb { uint W[]; };   // the cache chunk holding this slot's expert
+#include "moe_common.glsl"
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = p.slot;
+    uint col = T[slot * 4u + 3u].x;
+    if ((col & 0x80000000u) != 0u) return;   // slot computed by the other submission of this layer (hits first, misses after)
+    uvec2 gm = T[slot * 4u], um = T[slot * 4u + 1u];
+    bool two = p.partner != 0xFFFFFFFFu;
+    uint col2 = two ? (T[p.partner * 4u + 3u].x & 0x7FFFFFFFu) : 0u;
+    for (uint i = lane; i < p.blocks * 16u; i += 64u) {
+        sx[i] = X[col * p.blocks * 16u + i];
+        if (two) sx[512u + i] = X[col2 * p.blocks * 16u + i];
+    }
+    barrier();
+    uint row = gl_WorkGroupID.x * (64u / LPR) + lane / LPR, l = lane % LPR;
+    float g = 0.0, u = 0.0, g2 = 0.0, u2 = 0.0;
+    uint gb = gm.y + row * p.blocks * 5u, ub = um.y + row * p.blocks * 5u;
+    for (uint b = l; b < p.blocks; b += LPR) {
+        float xs = XS[col * p.blocks + b];
+        int xsum = XSUM[col * p.blocks + b];
+        float sg = uintBitsToFloat(W[gb + b * 5u]), su = uintBitsToFloat(W[ub + b * 5u]);
+        g += float(2 * block_dot(gb + b * 5u, b * 16u) - 3 * xsum) * (sg * xs);
+        u += float(2 * block_dot(ub + b * 5u, b * 16u) - 3 * xsum) * (su * xs);
+        if (two) {
+            float xs2 = XS[col2 * p.blocks + b];
+            int xsum2 = XSUM[col2 * p.blocks + b];
+            g2 += float(2 * block_dot(gb + b * 5u, 512u + b * 16u) - 3 * xsum2) * (sg * xs2);
+            u2 += float(2 * block_dot(ub + b * 5u, 512u + b * 16u) - 3 * xsum2) * (su * xs2);
+        }
+    }
+    red_g[lane] = g; red_u[lane] = u; red_g2[lane] = g2; red_u2[lane] = u2;
+    barrier();
+    for (uint step = LPR / 2u; step > 0u; step >>= 1u) {
+        if (l < step) { red_g[lane] += red_g[lane + step]; red_u[lane] += red_u[lane + step]; red_g2[lane] += red_g2[lane + step]; red_u2[lane] += red_u2[lane + step]; }
+        barrier();
+    }
+    if (l == 0u && row < p.rows) {
+        float gv = red_g[lane];
+        H[slot * p.rows + row] = red_u[lane] * (gv / (1.0 + exp(-gv)));
+        if (two) { float gv2 = red_g2[lane]; H[p.partner * p.rows + row] = red_u2[lane] * (gv2 / (1.0 + exp(-gv2))); }
+    }
+}

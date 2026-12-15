@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// y = W x for GGML Q8_0 rows read in place (34 bytes per 32 weights: f16 scale, 32 int8), activations int8 per 32
+// (scale XS, unused sum). Blocks straddle words: block b starts at byte 34 b (word 34b/4, byte offset 0 or 2).
+// lpr lanes per row (push constant, 4..64), 64 / lpr rows per workgroup. ncols (up to NC) columns per weight read:
+// x of column c at X[c * xstride], its scales at XS[c * blocks], y at Y[c * ystride].
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { uint W[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { uint X[]; };
+layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=3,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint xstride; uint ystride; uint lpr; uint ncols; } p;   // blocks = cols / 32
+#ifndef NC
+#define NC 2   // most columns a build handles (spv_q8_0_matvec: 2, spv_q8_0_matvec8: 8 for prompt batches)
+#endif
+shared float red[NC][64];
+uint word_at(uint byteoff) {   // 4 bytes starting at an even byte offset
+    uint w = byteoff >> 2u;
+    return (byteoff & 2u) == 0u ? W[w] : ((W[w] >> 16u) | (W[w + 1u] << 16u));
+}
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint lpr = p.lpr, row = gl_WorkGroupID.x * (64u / lpr) + lane / lpr, l = lane % lpr;
+    float acc[NC];
+    [[unroll]] for (uint c = 0u; c < NC; c++) acc[c] = 0.0;
+    if (row < p.rows) {
+        uint rowbyte = row * p.blocks * 34u;
+        for (uint b = l; b < p.blocks; b += lpr) {
+            uint o = rowbyte + b * 34u;
+            float d = unpackHalf2x16(word_at(o)).x;
+            uint w8[8];
+            [[unroll]] for (uint k = 0u; k < 8u; k++) w8[k] = word_at(o + 2u + 4u * k);
+            for (uint c = 0u; c < p.ncols; c++) {
+                int s = 0;
+                [[unroll]] for (uint k = 0u; k < 8u; k++) s += dotPacked4x8EXT(int(w8[k]), int(X[c * p.xstride + b * 8u + k]));
+                acc[c] += d * XS[c * p.blocks + b] * float(s);
+            }
+        }
+    }
+    [[unroll]] for (uint c = 0u; c < NC; c++) red[c][lane] = acc[c];
+    barrier();
+    for (uint step = lpr / 2u; step > 0u; step >>= 1u) {
+        if (l < step) [[unroll]] for (uint c = 0u; c < NC; c++) red[c][lane] += red[c][lane + step];
+        barrier();
+    }
+    if (l == 0u && row < p.rows) for (uint c = 0u; c < p.ncols; c++) Y[c * p.ystride + row] = red[c][lane];
+}

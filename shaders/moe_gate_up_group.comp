@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// h[route][r] = up_r(x) * silu(gate_r(x)) for the routes of one expert over a prompt chunk: a workgroup takes WG rows
+// (one invocation a row, every block of it) for TC of the expert's routes, so each weight block is fetched and
+// unpacked once for TC routes and each route's input is staged once for WG rows. L: the chunk's routes sorted by
+// expert (route = token * 8 + rank), this expert's at L[first .. first + count). X int8 per token in natural order,
+// XS scale and XSUM sum of the int8s per block of 64.
+#ifndef WG
+#define WG 128u
+#endif
+#ifndef TC
+#define TC 4u   // measured: 4 routes a workgroup 1.88 s gate/up on a 754-token prompt, 8: 2.88, 16: 4.74, 2: 3.39
+#endif
+layout(local_size_x=WG) in;
+layout(set=0,binding=0,std430) readonly buffer Lb { uint L[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { uint X[]; };
+layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=3,std430) readonly buffer XSUMb { int XSUM[]; };
+layout(set=0,binding=4,std430) writeonly buffer Hb { float H[]; };
+layout(set=0,binding=5,std430) readonly buffer Wb { uint W[]; };   // the cache chunk holding this expert
+layout(push_constant) uniform P { uint rows; uint blocks; uint first; uint count; uint gate; uint up; } p;   // rows 512, blocks 32
+shared uint sx[TC * 512u];
+shared float sxs[TC * 32u];
+shared int sxsum[TC * 32u];
+shared uint route[TC];
+void main() {
+    uint lane = gl_LocalInvocationID.x, at = gl_WorkGroupID.y * TC;
+    uint n = min(TC, p.count - at);
+    if (lane < n) route[lane] = L[p.first + at + lane];
+    barrier();
+    for (uint t = 0u; t < n; t++) {
+        uint tok = route[t] / 8u;
+        for (uint i = lane; i < p.blocks * 16u; i += WG) sx[t * 512u + i] = X[tok * p.blocks * 16u + i];
+        for (uint i = lane; i < p.blocks; i += WG) { sxs[t * 32u + i] = XS[tok * p.blocks + i]; sxsum[t * 32u + i] = XSUM[tok * p.blocks + i]; }
+    }
+    barrier();
+    uint row = gl_WorkGroupID.x * WG + lane;
+    if (row >= p.rows) return;
+    float g[TC], u[TC];
+    [[unroll]] for (uint t = 0u; t < TC; t++) { g[t] = 0.0; u[t] = 0.0; }
+    uint gb = p.gate + row * p.blocks * 5u, ub = p.up + row * p.blocks * 5u;
+    for (uint b = 0u; b < p.blocks; b++) {
+        float sg = uintBitsToFloat(W[gb + b * 5u]), su = uintBitsToFloat(W[ub + b * 5u]);
+        int cg[16], cu[16];   // word 4f + k of the input pairs with field f of code word k
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint wg = W[gb + b * 5u + 1u + k], wu = W[ub + b * 5u + 1u + k];
+            [[unroll]] for (uint f = 0u; f < 4u; f++) { cg[4u * f + k] = int((wg >> (2u * f)) & 0x03030303u); cu[4u * f + k] = int((wu >> (2u * f)) & 0x03030303u); }
+        }
+        [[unroll]] for (uint t = 0u; t < TC; t++) {
+            if (t >= n) continue;
+            uint xb = t * 512u + b * 16u;
+            int dg = 0, du = 0;
+            [[unroll]] for (uint j = 0u; j < 16u; j++) { int xv = int(sx[xb + j]); dg += dotPacked4x8EXT(cg[j], xv); du += dotPacked4x8EXT(cu[j], xv); }
+            float xs = sxs[t * 32u + b];
+            int xsum = sxsum[t * 32u + b];
+            g[t] += float(2 * dg - 3 * xsum) * (sg * xs);
+            u[t] += float(2 * du - 3 * xsum) * (su * xs);
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < TC; t++)
+        if (t < n) H[route[t] * p.rows + row] = u[t] * (g[t] / (1.0 + exp(-g[t])));
+}

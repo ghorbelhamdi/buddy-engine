@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+// part[slot][r] = down_r(h_slot) for one slot per dispatch (push constant), its cache chunk at the single binding W.
+// 8 rows x 8 lanes per workgroup (h has 8 blocks), the same lane split and reduction as moe_down_sw; moe_sum adds the
+// weighted parts in rank order. T[slot*4 + 2] down address.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Tb { uvec2 T[]; };
+layout(set=0,binding=1,std430) readonly buffer Unused { uint U[]; };
+layout(set=0,binding=2,std430) readonly buffer HQb { uint HQ[]; };
+layout(set=0,binding=3,std430) readonly buffer HSb { float HS[]; };
+layout(set=0,binding=4,std430) readonly buffer HSUMb { int HSUM[]; };
+layout(set=0,binding=5,std430) readonly buffer Sb { uint S[]; };
+layout(set=0,binding=6,std430) writeonly buffer Pb { float PART[]; };   // [slot][rows] unweighted down outputs
+layout(push_constant) uniform P { uint rows; uint blocks; uint slot; uint partner; } p;   // rows 2048, blocks 8 (512 / 64);
+// partner: slot of the same expert for the other column (computed here too), or 0xFFFFFFFF
+#ifndef LPR
+#define LPR 8u   // lanes per row (8, 4 or 2)
+#endif
+shared float red[64], red2[64];
+#define XQ_AT(i) HQ[i]
+layout(set=0,binding=7,std430) readonly buffer Wb { uint W[]; };   // the cache chunk holding this slot's expert
+#include "moe_common.glsl"
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * (64u / LPR) + lane / LPR, l = lane % LPR, s = p.slot;
+    bool two = p.partner != 0xFFFFFFFFu;
+    float part = 0.0, part2 = 0.0;
+    uvec2 dm = T[s * 4u + 2u];
+    uint db = dm.y + row * p.blocks * 5u;
+    for (uint b = l; b < p.blocks; b += LPR) {
+        uint hb = (s * p.blocks + b);
+        float sd = uintBitsToFloat(W[db + b * 5u]);
+        part += float(2 * block_dot(db + b * 5u, hb * 16u) - 3 * HSUM[hb]) * (sd * HS[hb]);
+        if (two) {
+            uint hb2 = (p.partner * p.blocks + b);
+            part2 += float(2 * block_dot(db + b * 5u, hb2 * 16u) - 3 * HSUM[hb2]) * (sd * HS[hb2]);
+        }
+    }
+    red[lane] = part; red2[lane] = part2;
+    barrier();
+    for (uint step = LPR / 2u; step > 0u; step >>= 1u) { if (l < step) { red[lane] += red[lane + step]; red2[lane] += red2[lane + step]; } barrier(); }
+    if (l == 0u && row < p.rows) {
+        PART[s * p.rows + row] = red[lane];
+        if (two) PART[p.partner * p.rows + row] = red2[lane];
+    }
+}

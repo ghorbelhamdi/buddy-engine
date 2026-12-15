@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// MoE router for one token: scores = Wr x (F32, 256 x 2048), top 8 (higher score first, ties to the lower expert id,
+// as the CPU's partial_sort), softmax over the 8, and the shared expert's gate sigmoid(ws . x). One workgroup of 256.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Rb { float WR[]; };     // [256][2048]
+layout(set=0,binding=1,std430) readonly buffer SGb { float WS[]; };    // [2048]
+layout(set=0,binding=2,std430) readonly buffer Xb { float X[]; };      // [2048]
+layout(set=0,binding=3,std430) writeonly buffer Ob { uint IDS[8]; float COEF[8]; float SHARE; } o;
+shared float xs[2048];
+shared float score[256];
+shared float bestv[256];
+shared uint besti[256];
+shared uint chosen[8];
+shared float red[256];
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    for (uint i = e; i < 2048u; i += 256u) xs[i] = X[i];
+    barrier();
+    float s = 0.0, sg = 0.0;
+    for (uint i = 0u; i < 2048u; i++) s += WR[e * 2048u + i] * xs[i];
+    for (uint i = e; i < 2048u; i += 256u) sg += WS[i] * xs[i];
+    score[e] = s; red[e] = sg;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) { if (e < st) red[e] += red[e + st]; barrier(); }
+    for (uint k = 0u; k < 8u; k++) {
+        bool taken = false;
+        for (uint j = 0u; j < k; j++) taken = taken || chosen[j] == e;
+        bestv[e] = taken ? -3.0e38 : score[e]; besti[e] = e;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (e < st) {
+                float a = bestv[e], b = bestv[e + st];
+                if (b > a || (b == a && besti[e + st] < besti[e])) { bestv[e] = b; besti[e] = besti[e + st]; }
+            }
+            barrier();
+        }
+        if (e == 0u) chosen[k] = besti[0];
+        barrier();
+    }
+    if (e == 0u) {
+        float m = score[chosen[0]], total = 0.0, ex[8];
+        for (uint k = 0u; k < 8u; k++) m = max(m, score[chosen[k]]);
+        for (uint k = 0u; k < 8u; k++) { ex[k] = exp(score[chosen[k]] - m); total += ex[k]; }
+        for (uint k = 0u; k < 8u; k++) { o.IDS[k] = chosen[k]; o.COEF[k] = ex[k] / total; }
+        o.SHARE = 1.0 / (1.0 + exp(-red[0]));
+    }
+}

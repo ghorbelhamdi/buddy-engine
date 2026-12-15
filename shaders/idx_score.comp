@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Sparse attention indexer, step 2 (SparseKeys::select): the 4 query heads (128 each) are RMS-normalized with
+// indexer.q_norm and rotated at the token's position; group b of pooled keys scores sum_h max(0, q_h . key_b).
+// Workgroup w scores groups 256 w .. 256 w + 255 of the count / 4 complete groups. Only for sparse columns.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Qb { float IQ[]; };     // [col][512]
+layout(set=0,binding=1,std430) readonly buffer Nb { float QN[]; };     // [128]
+layout(set=0,binding=2,std430) readonly buffer Rb { float ROPE[]; };   // [col][128]: cos[32], sin[32] at pos, ...
+layout(set=0,binding=3,std430) readonly buffer PLb { float POOL[]; };  // pooled keys [groups][128]
+layout(set=0,binding=4,std430) readonly buffer TOKb { uint TOK[]; };
+#ifndef NG
+#define NG 8192u   // groups the window holds: positions / 4 (as in idx_select)
+#endif
+layout(set=0,binding=5,std430) writeonly buffer Sb { float SC[]; };    // [col][NG]
+layout(push_constant) uniform PC { uint col0; } pcb;
+#define PCOL (pcb.col0 + gl_WorkGroupID.z)   // the column: a prompt batch dispatches all its columns at once (grid z)
+shared float q[512];
+shared float red[256];
+void main() {
+    uint c = PCOL, lane = gl_LocalInvocationID.x;
+    if (TOK[c * 4u + 2u] == 0u) return;
+    uint count = TOK[c * 4u] + 1u, groups = count / 4u;
+    for (uint i = lane; i < 512u; i += 256u) q[i] = IQ[c * 512u + i];
+    barrier();
+    for (uint h = 0u; h < 4u; h++) {
+        float v = lane < 128u ? q[h * 128u + lane] : 0.0;
+        red[lane] = v * v;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) { if (lane < s) red[lane] += red[lane + s]; barrier(); }
+        float inv = 1.0 / sqrt(red[0] / 128.0 + 1e-6);
+        barrier();
+        if (lane < 128u) q[h * 128u + lane] = v * inv * QN[lane];
+        barrier();
+        // rotary on the first 64 dims of the head: (a, b) = (v[j], v[32 + j]), j < 32
+        float a = 0.0, b2 = 0.0;
+        if (lane < 32u) { a = q[h * 128u + lane]; b2 = q[h * 128u + 32u + lane]; }
+        barrier();
+        if (lane < 32u) {
+            float cs = ROPE[c * 128u + lane], sn = ROPE[c * 128u + 32u + lane];
+            q[h * 128u + lane] = a * cs - b2 * sn;
+            q[h * 128u + 32u + lane] = a * sn + b2 * cs;
+        }
+        barrier();
+    }
+    uint b = gl_WorkGroupID.x * 256u + lane;
+    if (b >= groups) return;
+    float s = 0.0;
+    for (uint h = 0u; h < 4u; h++) {
+        float d = 0.0;
+        for (uint k = 0u; k < 128u; k++) d += q[h * 128u + k] * POOL[b * 128u + k];
+        s += max(0.0, d);
+    }
+    SC[c * NG + b] = s;
+}

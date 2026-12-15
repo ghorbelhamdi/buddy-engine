@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// DeltaNet step 1 (one token): qkv[i] = silu(taps[3]*z[i] + sum_j past[j][i]*taps[j]) for the 8192 q/k/v channels
+// (4-tap causal convolution, oldest tap first), shift the 3-step history, then L2-normalize the 32 q/k vectors of 128
+// (channels 0..4095). One workgroup of 128 lanes per 128 channels (64 workgroups); the first 32 workgroups also
+// normalize their vector (q heads 0..15, k heads 16..31).
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Zb { float Z[]; };          // projection output [12288]
+layout(set=0,binding=1,std430) buffer Cb { float C[]; };                   // history [3][8192], oldest first
+layout(set=0,binding=2,std430) readonly buffer Kb { float TAPS[]; };       // [8192][4]
+layout(set=0,binding=3,std430) writeonly buffer Ob { float QKV[]; };       // [8192]
+layout(push_constant) uniform PC { uint col; } pc;   // column: Z at col * 12288, QKV at col * 8192
+shared float red[128];
+void main() {
+    uint lane = gl_LocalInvocationID.x, i = gl_WorkGroupID.x * 128u + lane;
+    float x = Z[pc.col * 12288u + i];
+    float a = TAPS[i * 4u + 3u] * x;
+    for (uint j = 0u; j < 3u; j++) a += C[j * 8192u + i] * TAPS[i * 4u + j];
+    float y = a / (1.0 + exp(-a));
+    C[i] = C[8192u + i]; C[8192u + i] = C[16384u + i]; C[16384u + i] = x;
+    if (gl_WorkGroupID.x < 32u) {
+        red[lane] = y * y;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) { if (lane < s) red[lane] += red[lane + s]; barrier(); }
+        y *= 1.0 / sqrt(red[0] + 1e-6);
+    }
+    QKV[pc.col * 8192u + i] = y;
+}

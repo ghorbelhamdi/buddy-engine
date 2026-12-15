@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// streams[i] += gain[i / 2048] * (shared[i % 2048] * share + routed[i % 2048]), the CPU's order: out = shared * share,
+// out += routed sum, combine.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) buffer Hb { float H[]; };
+layout(set=0,binding=1,std430) readonly buffer Gb { float G[]; };
+layout(set=0,binding=2,std430) readonly buffer Sb { float SH[]; };
+layout(set=0,binding=3,std430) readonly buffer Yb { float Y[]; };
+layout(set=0,binding=4,std430) readonly buffer Rb { uint RO[]; };   // per column 32 words: ids, coefficients, share at 16
+void main() {
+    uint i = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;   // grid y = column
+    if (i >= 8192u) return;
+    float o = SH[c * 2048u + i % 2048u] * uintBitsToFloat(RO[c * 32u + 16u]);
+    o += Y[c * 2048u + i % 2048u];
+    H[c * 8192u + i] += G[c * 4u + i / 2048u] * o;
+}

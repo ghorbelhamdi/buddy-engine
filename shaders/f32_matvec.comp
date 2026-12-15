@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// y = W x for F32 rows (16 lanes per row, 4 rows per workgroup, coalesced vec4 loads). cols multiple of 64.
+#ifndef NC
+#define NC 1   // columns, fixed at compile time (spv_f32_matvec, spv_f32_matvec2)
+#endif
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { vec4 W[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { vec4 X[]; };
+layout(set=0,binding=2,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; uint cols; uint ncols; } p;   // ncols (1 or 2): x [c][cols], y [c][rows]
+shared float red[NC][64];
+void main() {
+    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * 4u + lane / 16u, l = lane % 16u;
+    uint q = p.cols / 4u;
+    float acc[NC];
+    [[unroll]] for (uint c = 0u; c < NC; c++) acc[c] = 0.0;
+    if (row < p.rows) for (uint i = l; i < q; i += 16u) {
+        vec4 w = W[row * q + i];
+        [[unroll]] for (uint c = 0u; c < NC; c++) acc[c] += dot(w, X[c * q + i]);
+    }
+    [[unroll]] for (uint c = 0u; c < NC; c++) red[c][lane] = acc[c];
+    barrier();
+    for (uint s = 8u; s > 0u; s >>= 1u) {
+        if (l < s) [[unroll]] for (uint c = 0u; c < NC; c++) red[c][lane] += red[c][lane + s];
+        barrier();
+    }
+    if (l == 0u && row < p.rows) [[unroll]] for (uint c = 0u; c < NC; c++) Y[c * p.rows + row] = red[c][lane];
+}

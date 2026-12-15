@@ -1,0 +1,217 @@
+"""Loopback HTTP contract. Use --real with two shards for real generation."""
+import argparse
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import threading
+import time
+
+root=Path(__file__).resolve().parents[1]
+test=root/'build/api'
+engine=root/'build/buddy-engine'
+key=secrets.token_hex(32)
+port=None
+
+@contextlib.contextmanager
+def server(cmd,think=False,cache=None):
+    global port
+    with tempfile.TemporaryFile() as logs:
+        env={**os.environ,'BUDDY_ENGINE_KEY':key,'BUDDY_THINK':str(int(think))}
+        env.pop('BUDDY_SYSTEM_CACHE_DIR',None)
+        if cache is not None: env['BUDDY_SYSTEM_CACHE_DIR']=str(cache)
+        p=subprocess.Popen(cmd,env=env,stderr=logs,stdout=subprocess.DEVNULL)
+        try:
+            end=time.monotonic()+60
+            while time.monotonic()<end:
+                data=os.pread(logs.fileno(),100000,0)
+                ready=re.search(rb'listening 127\.0\.0\.1:(\d+)',data)
+                if ready:
+                    port=int(ready[1])
+                    break
+                if p.poll() is not None: raise RuntimeError(data[-500:])
+                time.sleep(.02)
+            else: raise RuntimeError('server startup deadline')
+            try: yield logs
+            except BaseException:
+                # the engine's own log tail (it never contains the prompt or the key)
+                print(os.pread(logs.fileno(),200000,0)[-3000:].decode(errors='replace'))
+                raise
+        finally:
+            p.terminate()
+            try: p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            assert key.encode() not in os.pread(logs.fileno(),100000,0)
+
+def open_request(body=None,path='/v1/chat/completions',auth=key):
+    conn=http.client.HTTPConnection('127.0.0.1',port,timeout=90)
+    headers={'Content-Type':'application/json'}
+    if auth is not None: headers['Authorization']='Bearer '+auth
+    data=json.dumps(body).encode() if isinstance(body,dict) else body
+    conn.request('GET' if body is None else 'POST',path,data,headers)
+    return conn,conn.getresponse()
+
+def request(body=None,status=200,**kwargs):
+    conn,r=open_request(body,**kwargs)
+    try:
+        data=r.read()
+        assert r.status==status,(r.status,data[:160])
+        if r.getheader('Content-Type','').startswith('text/event-stream'):
+            lines=[line[6:] for line in data.splitlines() if line.startswith(b'data: ')]
+            assert lines[-1]==b'[DONE]' and lines.count(b'[DONE]')==1
+            return [json.loads(line) for line in lines[:-1]]
+        return json.loads(data)
+    finally:
+        conn.close()
+
+def chat(text,**extra):
+    return {'model':'fixture','messages':[{'role':'user','content':text}],**extra}
+
+def choice(data):
+    return data['choices'][0]
+
+def streamed(events):
+    deltas=[choice(e)['delta'] for e in events if e.get('choices')]
+    assert deltas[0]=={'role':'assistant'}
+    return ''.join(d.get('content','') for d in deltas)
+
+def basic():
+    assert request(path='/health',auth=None)['status']=='ok'
+    for auth in (None,'wrong'):
+        assert 'error' in request(chat('hi'),401,auth=auth)
+    assert 'data' in request(path='/v1/models')
+    for b in (b'{',{},chat('bad',max_tokens=-5),chat('bad',max_tokens=0),
+              chat('bad',n=2),chat('bad',stop=['']),chat('bad',tool_choice='required'),
+              chat([{'type':'image_url','image_url':{'url':'unused'}}]),
+              b'['*200+b']'*200):
+        assert request(b,400)['error']
+    assert request(chat('bad',max_tokens=16385),400)['error']
+
+def contract():
+    no_key=subprocess.run([test],env={**os.environ,'BUDDY_ENGINE_KEY':''},capture_output=True,timeout=10)
+    assert no_key.returncode and b'BUDDY_ENGINE_KEY' in no_key.stderr
+    with server([test]):
+        basic()
+        text='A🌙 — 你好، عالم'
+        assert choice(request(chat(text)))['message']['content']==text
+        parts=request(chat(text,stream=True,stream_options={'include_usage':True}))
+        assert streamed(parts)==text and choice(parts[-2])['finish_reason']=='stop'
+        assert parts[-1]['usage']['completion_tokens']==len(text.encode())+1
+        assert streamed(request(chat('helloXYZmore',stream=True,stop='XYZ')))=='hello'
+        assert streamed(request(chat('abcXY',stream=True,stop=['XYZ','<end>'])))=='abcXY'
+        assert choice(request(chat('A</think>B',reasoning_effort='low')))['message']=={
+            'role':'assistant','reasoning_content':'A','content':'B'}
+        assert streamed(request(chat('A</think>B',reasoning_effort='low',stream=True)))=='B'
+        schema={'type':'function','function':{'name':'tap','parameters':{'type':'object',
+            'properties':{'element':{'type':'integer'},'label':{'type':'string'}},'required':['element']}}}
+        tool='<tool_call>\n<function=tap>\n<parameter=element>\n64\n</parameter>\n<parameter=label>\n007\n</parameter>\n</function>\n</tool_call>'
+        opts={'tools':[schema]}
+        reply=choice(request(chat(tool,**opts)))
+        assert reply['finish_reason']=='tool_calls' and reply['message']['content'] is None
+        call=reply['message']['tool_calls'][0]
+        assert call['function']['name']=='tap'
+        assert json.loads(call['function']['arguments'])=={'element':64,'label':'007'}
+        parts=request(chat('Opening. '+tool+tool,stream=True,**opts))
+        assert streamed(parts)=='Opening. ' and choice(parts[-1])['finish_reason']=='tool_calls'
+        calls=choice(parts[-2])['delta']['tool_calls']
+        assert [c['index'] for c in calls]==[0,1] and calls[0]['id']!=calls[1]['id']
+        for bad in (tool[:-2],tool.replace('tap','unknown'),tool.replace('64','false'),
+                    tool.replace('element','other'),tool+'junk',tool.replace('element','label')):
+            assert choice(request(chat(bad,**opts)))['message']=={'role':'assistant','content':bad}
+        truncated=choice(request(chat(tool,max_completion_tokens=len(tool),**opts)))
+        assert truncated['finish_reason']=='length' and 'tool_calls' not in truncated['message']
+        assert 'tool_calls' not in choice(request(chat(tool,tool_choice='none',**opts)))['message']
+        assert request(chat('error'),500)['error']['message']=='Generation interrupted'
+        assert 'error' in request(chat('error',stream=True))[-1]
+        # Issue a tool follow-up as soon as the terminal event arrives,
+        # before consuming usage or closing the first HTTP response.
+        for _ in range(20):
+            previous,stream=open_request(chat(tool,stream=True,stream_options={'include_usage':True},**opts))
+            assert stream.status==200
+            while True:
+                line=stream.readline()
+                assert line,'missing terminal event'
+                if line.startswith(b'data: ') and choice(json.loads(line[6:]))['finish_reason']=='tool_calls':
+                    break
+            assert choice(request(chat('follow-up')))['message']['content']=='follow-up'
+            stream.read()
+            previous.close()
+        conn,r=open_request(chat('wait',stream=True))
+        assert r.status==200 and b'assistant' in r.readline()
+        assert request(path='/health',auth=None)['status']=='ok'
+        # one request waits for its turn, another is refused at once
+        queued=[]
+        waiter=threading.Thread(target=lambda: queued.append(request(chat('queued'))))
+        waiter.start()
+        time.sleep(.5)
+        assert request(chat('busy'),503)['error']
+        r.close()
+        conn.close()
+        waiter.join(10)
+        assert queued and choice(queued[0])['message']['content']=='queued'
+        end=time.monotonic()+3
+        while True:
+            c,resp=open_request(chat('free'))
+            status=resp.status
+            resp.read()
+            c.close()
+            if status==200: break
+            assert status==503 and time.monotonic()<end,'cancellation failed to release session'
+            time.sleep(.03)
+    with server([test],think=True):
+        assert choice(request(chat('hidden</think>ok')))['message']['reasoning_content']=='hidden'
+        assert choice(request(chat('ok',reasoning_effort='off')))['message']['content']=='ok'
+    print('HTTP auth, errors, SSE, UTF-8, tool calls, cancellation, health and busy handling passed.')
+
+def fixtures(shards,folder):
+    rows=[(Path(folder)/f'req{i}.json').read_bytes() for i in (1,2,3)]
+    payload=b''.join(json.dumps(json.loads(row)).encode()+b'\n' for row in rows)
+    rendered=subprocess.check_output([test,*shards],input=payload)
+    pairs=[json.loads(line) for line in rendered.splitlines()]
+    assert len(pairs)==3 and len(set(p[0] for p in pairs))==1
+    all_text=[pairs[0][0]]+[p[1] for p in pairs]
+    encoded=subprocess.check_output([engine,*shards,'encode',*['1'+s for s in all_text]])
+    ids=[row.split() for row in encoded.splitlines()]
+    assert [len(row) for row in ids]==[2929,2959,4723,4786]
+    for row in ids[1:]: assert row[:2929]==ids[0]
+    print('Buddy request token counts and common 2929-token prefix matched.')
+
+def real(shards):
+    flags=['--gguf-dot','--parallel-experts','--mtp','--thermal']
+    # BUDDY_TEST_FLAGS: extra engine options before the shards, e.g. the GPU path:
+    # '--cache-mib 5120 --readers 8 --gpu-layers --overlay experts-q8-2bit.bme'
+    flags+=os.environ.get('BUDDY_TEST_FLAGS','').split()
+    with server([engine,*flags,*shards,'serve','0','fixture']) as logs:
+        basic()
+        assert request(chat('hi',max_tokens=32768),400)['error']
+        prompt='What is 2+2? Answer with a digit.'
+        first=request(chat(prompt,max_tokens=4))
+        text=choice(first)['message']['content']
+        assert text and '4' in text,text
+        events=request(chat(prompt,stream=True,max_tokens=4,stream_options={'include_usage':True}))
+        assert streamed(events)==text and events[-1]['usage']==first['usage']
+        more=chat('And 3+3?',max_tokens=3)
+        more['messages']=[{'role':'user','content':prompt},{'role':'assistant','content':text},*more['messages']]
+        follow=choice(request(more))['message']['content']
+        assert '6' in follow,follow
+        data=os.pread(logs.fileno(),100000,0)
+        assert b'source=system' in data and b'source=conversation' in data,data[-800:]
+        assert prompt.encode() not in data
+        print('Live Qwen answers',repr(text),repr(follow),'usage',first['usage'])
+        print(*[s.decode() for s in data.splitlines() if b'reused_tokens' in s],sep='\n')
+
+if __name__=='__main__':
+    args=argparse.ArgumentParser()
+    args.add_argument('--real',nargs=2)
+    args.add_argument('--fixtures',nargs=3)
+    a=args.parse_args()
+    if a.fixtures: fixtures(a.fixtures[:2],a.fixtures[2])
+    if a.real: real(a.real)
+    if not a.real and not a.fixtures: contract()

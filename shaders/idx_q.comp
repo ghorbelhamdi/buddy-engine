@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Sparse attention indexer, step 1: q = Wq x (indexer.q_proj, F32 512 x 2048) for column col, only when that column
+// attends sparsely (TOK[col*4 + 2] != 0). 16 lanes per row, 4 rows per workgroup.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { vec4 W[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { vec4 X[]; };      // [col][512] (2048 floats)
+layout(set=0,binding=2,std430) writeonly buffer Yb { float Y[]; };    // [col][512]
+layout(set=0,binding=3,std430) readonly buffer TOKb { uint TOK[]; };
+layout(push_constant) uniform PC { uint col0; } pcb;
+#define PCOL (pcb.col0 + gl_WorkGroupID.z)   // the column: a prompt batch dispatches all its columns at once (grid z)
+shared float red[64];
+void main() {
+    if (TOK[PCOL * 4u + 2u] == 0u) return;
+    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * 4u + lane / 16u, l = lane % 16u;
+    float acc = 0.0;
+    for (uint i = l; i < 512u; i += 16u) acc += dot(W[row * 512u + i], X[PCOL * 512u + i]);
+    red[lane] = acc;
+    barrier();
+    for (uint s = 8u; s > 0u; s >>= 1u) { if (l < s) red[lane] += red[lane + s]; barrier(); }
+    if (l == 0u) Y[PCOL * 512u + row] = red[lane];
+}

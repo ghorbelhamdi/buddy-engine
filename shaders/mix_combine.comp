@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Stream mixing, step 5: x[k] = sum over the 4 streams of 0.25 * N[s*2048 + k] * sigmoid(gate[s*2048 + k]), and its
+// int8 per 32 for the next projection (grid exactly 8 x columns workgroups).
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Nb { float N[]; };      // normalized [col][8192]
+layout(set=0,binding=1,std430) readonly buffer Gb { float GT[]; };     // gates [col][8192]
+layout(set=0,binding=2,std430) writeonly buffer Xb { float XO[]; };    // [col][2048]
+layout(set=0,binding=3,std430) writeonly buffer QOb { uint QO[]; };      // int8 of the outputs, 32 per group
+layout(set=0,binding=4,std430) writeonly buffer QSOb { float QSO[]; };
+layout(set=0,binding=5,std430) writeonly buffer QSUMOb { int QSUMO[]; };
+#define QN 256u
+#include "quant_wg.glsl"
+
+void main() {
+    uint k = gl_GlobalInvocationID.x, col = gl_WorkGroupID.y;
+    float x = 0.0;
+    for (uint s = 0u; s < 4u; s++) {
+        uint i = col * 8192u + s * 2048u + k;
+        x += 0.25 * N[i] * (1.0 / (1.0 + exp(-GT[i])));
+    }
+    XO[col * 2048u + k] = x;
+    quant_wg(x, gl_LocalInvocationID.x, col * 64u + gl_WorkGroupID.x * 8u);
+}

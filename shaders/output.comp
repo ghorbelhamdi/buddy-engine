@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// One workgroup per Q4_K row and input column. Eight lanes cooperate
+// per 256-weight block. Each lane unpacks four channels in each group.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(set=0,binding=1,std430) buffer IO { float data[]; };
+layout(push_constant) uniform Tile { uint first; uint rows; } tile;
+shared float partial[64];
+uint octet(uint base,uint i) {
+    return bitfieldExtract(w[base+1+i/4],int(8*(i%4)),8);
+}
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    uint row=gl_WorkGroupID.x;
+    uint col=gl_WorkGroupID.y;
+    uint block=lane/8;
+    uint j=lane%8;
+    uint base=(row*8+block)*36;
+    vec2 factors=unpackHalf2x16(w[base]);
+    float sum=0;
+    for(uint g=0;g<8;g++) {
+        uint s,m;
+        if(g<4) {
+            s=octet(base,g)&63;
+            m=octet(base,g+4)&63;
+        } else {
+            uint packed=octet(base,g+4);
+            s=(packed&15)|((octet(base,g-4)>>6)<<4);
+            m=(packed>>4)|((octet(base,g)>>6)<<4);
+        }
+        uint q=w[base+4+8*(g/2)+j]>>(4*(g%2));
+        vec4 weights=vec4(uvec4(q,q>>8,q>>16,q>>24)&15u)*(factors.x*float(s))-factors.y*float(m);
+        uint x=col*2048+block*256+g*32+j*4;
+        sum+=dot(weights,vec4(data[x],data[x+1],data[x+2],data[x+3]));
+    }
+    partial[lane]=sum;
+    barrier();
+    for(uint step=32;step>0;step>>=1) {
+        if(lane<step) partial[lane]+=partial[lane+step];
+        barrier();
+    }
+    if(lane==0) data[8*2048+col*tile.rows+tile.first+row]=partial[0];
+}

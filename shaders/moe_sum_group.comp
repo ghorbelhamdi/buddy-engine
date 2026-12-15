@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// y[token][r] = sum over the token's 8 routes, in rank order, of coefficient * part[route][r]: moe_sum's operations
+// in its order, for every token of a prompt chunk (grid y = token).
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Cb { float C[]; };   // [route] coefficient
+layout(set=0,binding=1,std430) readonly buffer Pb { float PART[]; };
+layout(set=0,binding=2,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; } p;
+void main() {
+    uint row = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
+    float total = 0.0;
+    for (uint k = 0u; k < 8u; k++) total += C[t * 8u + k] * PART[(t * 8u + k) * p.rows + row];
+    Y[t * p.rows + row] = total;
+}

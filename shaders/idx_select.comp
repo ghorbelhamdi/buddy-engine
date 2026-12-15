@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Sparse attention indexer, step 3: the 512 best of the count / 4 groups (higher score first, ties to the lower group,
+// as SparseKeys::select's nth_element), in ascending group order, each expanded to its 4 positions, then the positions
+// of the incomplete last group: SEL[col][0 .. 2048 + count % 4). One workgroup per column.
+// The 512th best score is found by its bits, highest first (32 rounds of "how many scores are at least this?", each
+// lane counting its own groups), then every group above it is kept and, of those equal to it, the first ones in group
+// order. Exact, and its work grows with the number of groups, not with its square (ranking every group against every
+// other took a shared copy of all scores: 4096 groups, a 16K window, was the most that fitted).
+#ifndef NG
+#define NG 8192u   // groups the window holds: positions / 4 (a 32K window)
+#endif
+#define GPL (NG / 512u)   // groups a lane takes, consecutive: the output order follows the lane order
+layout(local_size_x=512) in;   // (1024 lanes failed pipeline creation on Adreno 750)
+layout(set=0,binding=0,std430) readonly buffer Sb { float SC[]; };     // [col][NG]
+layout(set=0,binding=1,std430) readonly buffer TOKb { uint TOK[]; };
+layout(set=0,binding=2,std430) writeonly buffer SLb { uint SEL[]; };   // [col][2056]
+layout(push_constant) uniform PC { uint col0; } pcb;
+#define PCOL (pcb.col0 + gl_WorkGroupID.z)   // the column: a prompt batch dispatches all its columns at once (grid z)
+shared uint cnt[512];
+shared uint pre[512];
+// a float's bits as an unsigned number in the same order as the floats
+uint key(float f) { uint u = floatBitsToUint(f); return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u); }
+void main() {
+    uint c = PCOL, lane = gl_LocalInvocationID.x;
+    if (TOK[c * 4u + 2u] == 0u) return;
+    uint count = TOK[c * 4u] + 1u, groups = count / 4u;
+    uint k[GPL];
+    uint n = 0u;
+    for (uint i = 0u; i < GPL; i++) {
+        uint b = lane * GPL + i;
+        k[i] = 0u;
+        if (b < groups) { k[i] = key(SC[c * NG + b]); n = i + 1u; }
+    }
+    // T: the largest value with at least 512 scores at or above it = the 512th best score
+    uint T = 0u;
+    for (int bit = 31; bit >= 0; bit--) {
+        uint cand = T | (1u << uint(bit));
+        uint m = 0u;
+        for (uint i = 0u; i < n; i++) m += k[i] >= cand ? 1u : 0u;
+        cnt[lane] = m;
+        barrier();
+        for (uint s = 256u; s > 0u; s >>= 1u) { if (lane < s) cnt[lane] += cnt[lane + s]; barrier(); }
+        uint total = cnt[0];
+        barrier();
+        if (total >= 512u) T = cand;
+    }
+    // how many are above T (all kept), and how many equal to T come before this lane's
+    uint above = 0u, equal = 0u;
+    for (uint i = 0u; i < n; i++) { above += k[i] > T ? 1u : 0u; equal += k[i] == T ? 1u : 0u; }
+    cnt[lane] = above; pre[lane] = equal;
+    barrier();
+    for (uint s = 256u; s > 0u; s >>= 1u) { if (lane < s) cnt[lane] += cnt[lane + s]; barrier(); }
+    uint room = 512u - cnt[0];   // of the scores equal to T, this many are kept: the first in group order
+    barrier();
+    for (uint off = 1u; off < 512u; off <<= 1u) {   // inclusive scan (Hillis-Steele)
+        uint v = lane >= off ? pre[lane - off] : 0u;
+        barrier();
+        pre[lane] += v;
+        barrier();
+    }
+    uint before = pre[lane] - equal;
+    uint mine = 0u, keep = 0u;
+    for (uint i = 0u; i < n; i++) {
+        bool take = k[i] > T;
+        if (k[i] == T) { take = before < room; before++; }
+        if (take) { keep |= 1u << i; mine++; }
+    }
+    barrier();
+    pre[lane] = mine;
+    barrier();
+    for (uint off = 1u; off < 512u; off <<= 1u) {
+        uint v = lane >= off ? pre[lane - off] : 0u;
+        barrier();
+        pre[lane] += v;
+        barrier();
+    }
+    uint at = pre[lane] - mine;
+    for (uint i = 0u; i < n; i++) {
+        if ((keep & (1u << i)) == 0u) continue;
+        uint b = lane * GPL + i;
+        for (uint j = 0u; j < 4u; j++) SEL[c * 2056u + at * 4u + j] = b * 4u + j;
+        at++;
+    }
+    uint tail = count % 4u;
+    if (lane < tail) SEL[c * 2056u + 2048u + lane] = count - tail + lane;
+}

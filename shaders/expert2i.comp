@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// y = W x, 2-bit symmetric blocks of 64 (value = scale * (2c - 3), c in 0..3), integer dot products.
+// Weights (GPU layout): codes[row*blocks + b] uvec4; word k holds channels k*16 .. k*16+15, channel k*16 + 4i + f
+// in byte i at bits 2f. scales[row*blocks + b] float.
+// Input, quantized on the CPU to int8 per block of 64 with scale xs[b] and code sum xsum[b] (sum of the int8s):
+// xq[b*16 + k*4 + f] packs the int8s of channels k*16 + 4i + f for i = 0..3 (byte i), matching
+// (word >> 2f) & 0x03030303. Then dot(2c - 3, x) = 2 dot(c, x) - 3 sum(x).
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Codes { uvec4 codes[]; };
+layout(set=0,binding=1,std430) readonly buffer Scales { float scales[]; };
+layout(set=0,binding=2,std430) readonly buffer XQ { uint xq[]; };
+layout(set=0,binding=3,std430) readonly buffer XS { float xs[]; };
+layout(set=0,binding=4,std430) readonly buffer XSum { int xsum[]; };
+layout(set=0,binding=5,std430) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; } p;   // blocks <= 64 (cols <= 4096)
+shared uint sq[1024];
+shared float sxs[64];
+shared int sxsum[64];
+shared float red[64];
+
+int word_dot(uint w, uint base) {
+    int s = 0;
+    s += dotPacked4x8EXT(int(w & 0x03030303u), int(sq[base]));
+    s += dotPacked4x8EXT(int((w >> 2u) & 0x03030303u), int(sq[base + 1u]));
+    s += dotPacked4x8EXT(int((w >> 4u) & 0x03030303u), int(sq[base + 2u]));
+    s += dotPacked4x8EXT(int((w >> 6u) & 0x03030303u), int(sq[base + 3u]));
+    return s;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    for (uint i = lane; i < p.blocks * 16u; i += 64u) sq[i] = xq[i];
+    for (uint i = lane; i < p.blocks; i += 64u) { sxs[i] = xs[i]; sxsum[i] = xsum[i]; }
+    barrier();
+    uint row = gl_WorkGroupID.x * 4u + lane / 16u;
+    uint l = lane % 16u;
+    float acc = 0.0;
+    if (row < p.rows) {
+        for (uint b = l; b < p.blocks; b += 16u) {
+            uvec4 c = codes[row * p.blocks + b];
+            uint base = b * 16u;
+            int s = word_dot(c.x, base) + word_dot(c.y, base + 4u) + word_dot(c.z, base + 8u) + word_dot(c.w, base + 12u);
+            acc += float(2 * s - 3 * sxsum[b]) * (scales[row * p.blocks + b] * sxs[b]);
+        }
+    }
+    red[lane] = acc;
+    barrier();
+    for (uint step = 8u; step > 0u; step >>= 1u) {
+        if (l < step) red[lane] += red[lane + step];
+        barrier();
+    }
+    if (l == 0u && row < p.rows) y[row] = red[lane];
+}

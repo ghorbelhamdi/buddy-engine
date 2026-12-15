@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+// y[col][r] = sum over the column's slots, in rank order, of coefficient * down_r(h_slot). 8 rows x 8 lanes per
+// workgroup (h has 8 blocks). Slots of one column are contiguous: S[col*2] first slot, S[col*2+1] count.
+// T[slot*4 + 0] down word offset, +3 coefficient bits.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { uint W[]; };
+layout(set=0,binding=1,std430) readonly buffer Tb { uint T[]; };
+layout(set=0,binding=2,std430) readonly buffer HQb { uint HQ[]; };
+layout(set=0,binding=3,std430) readonly buffer HSb { float HS[]; };
+layout(set=0,binding=4,std430) readonly buffer HSUMb { int HSUM[]; };
+layout(set=0,binding=5,std430) readonly buffer Sb { uint S[]; };
+layout(set=0,binding=6,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint col; } p;   // rows 2048, blocks 8 (512 / 64)
+shared float red[64];
+#define XQ_AT(i) HQ[i]
+#include "moe_common.glsl"
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 8u + lane / 8u, l = lane % 8u;
+    uint first = S[p.col * 2u], count = S[p.col * 2u + 1u];
+    float total = 0.0;
+    for (uint s = first; s < first + count; s++) {
+        float part = 0.0;
+        uint db = T[s * 4u] + row * p.blocks * 5u;
+        for (uint b = l; b < p.blocks; b += 8u) {
+            uint hb = (s * p.blocks + b);
+            part += float(2 * block_dot(db + b * 5u, hb * 16u) - 3 * HSUM[hb]) * (uintBitsToFloat(W[db + b * 5u]) * HS[hb]);
+        }
+        red[lane] = part;
+        barrier();
+        for (uint step = 4u; step > 0u; step >>= 1u) { if (l < step) red[lane] += red[lane + step]; barrier(); }
+        if (l == 0u) total += uintBitsToFloat(T[s * 4u + 3u]) * red[lane];
+        barrier();
+    }
+    if (l == 0u && row < p.rows) Y[p.col * p.rows + row] = total;
+}

@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// attn_split for HPW query heads a workgroup that share a key/value head (h0 .. h0 + HPW - 1, h0 = HPW * grid x):
+// each key and value is read once for them instead of once a head. Grid (16 / HPW, chunks, columns). Per head the
+// same scores, chunk max, sum and partial output as attn_split (sums in another order). Two lanes a key score it
+// for every head (16-byte loads, no subgroup reductions); the values go four keys at a time.
+#ifndef HPW
+#define HPW 4u   // measured on a 3778-token prompt, attention GPU time: 4 heads 52.9 s, 2: 62.8, 8: 63.9, 1 (attn_split): 83.9
+#endif
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer QGb { float QG[]; };
+layout(set=0,binding=1,std430) readonly buffer KCb { float KC[]; };
+layout(set=0,binding=1,std430) readonly buffer KC4b { vec4 KC4[]; };   // the same keys, 16 bytes a load
+layout(set=0,binding=2,std430) readonly buffer VCb { float VC[]; };
+layout(set=0,binding=3,std430) readonly buffer SLb { uint SEL[]; };
+layout(set=0,binding=4,std430) writeonly buffer PRb { float PART[]; };  // [16][chunks][258]: m, l, o[256]
+layout(set=0,binding=5,std430) readonly buffer TOKb { uint TOK[]; };   // per column {pos, n, sel, chunks} (host-written)
+layout(push_constant) uniform PC { uint col0; } pcb;
+#define PCOL (pcb.col0 + gl_WorkGroupID.z)
+shared float q[HPW][256];
+shared float s[HPW][128];
+shared uint rows[128];
+shared float red[256];
+shared float sp[2][HPW][128];   // hf-dot products: two lanes a key
+shared float mh[HPW], lh[HPW];
+void main() {
+    uint g = gl_WorkGroupID.x, c = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x, h0 = g * HPW, base = (h0 / 8u) * 256u;
+    uint n = TOK[PCOL * 4u + 1u], sel = TOK[PCOL * 4u + 2u], chunks = TOK[PCOL * 4u + 3u], qo = PCOL * 8192u;
+    if (c >= chunks) return;
+    uint first = c * 128u, count = min(128u, n - first);
+    [[unroll]] for (uint i = 0u; i < HPW; i++) q[i][lane] = QG[qo + (h0 + i) * 512u + lane];
+    if (lane < count) rows[lane] = (sel != 0u ? SEL[PCOL * 2056u + first + lane] : first + lane) * 512u + base;
+    barrier();
+    {   // lane 2j + hf: key j's dims 128 hf .. 128 hf + 127 for every head, 16 bytes a load
+        uint j = lane / 2u, hf = lane % 2u;
+        float a[HPW];
+        [[unroll]] for (uint i = 0u; i < HPW; i++) a[i] = 0.0;
+        if (j < count) {
+            uint kb = (rows[j] + 128u * hf) / 4u;
+            for (uint d4 = 0u; d4 < 32u; d4++) {
+                vec4 k = KC4[kb + d4];
+                uint d = 128u * hf + 4u * d4;
+                [[unroll]] for (uint i = 0u; i < HPW; i++) a[i] += dot(vec4(q[i][d], q[i][d + 1u], q[i][d + 2u], q[i][d + 3u]), k);
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < HPW; i++) sp[hf][i][j] = a[i];
+        barrier();
+        if (lane < 128u) [[unroll]] for (uint i = 0u; i < HPW; i++) s[i][lane] = (sp[0][i][lane] + sp[1][i][lane]) / 16.0;
+    }
+    barrier();
+    uint hi = lane / 32u, l32 = lane % 32u;
+    bool on = hi < HPW;
+    float mx = -3.0e38;
+    [[unroll]] for (uint r = 0u; r < 4u; r++) { uint j = l32 + 32u * r; if (on && j < count) mx = max(mx, s[hi][j]); }
+    red[lane] = mx;
+    barrier();
+    for (uint st = 16u; st > 0u; st >>= 1u) { if (l32 < st) red[lane] = max(red[lane], red[lane + st]); barrier(); }
+    float m = red[lane - l32];
+    if (on && l32 == 0u) mh[hi] = m;
+    barrier();
+    float sum = 0.0;
+    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        uint j = l32 + 32u * r;
+        if (on && j < count) { float e = exp(s[hi][j] - m); s[hi][j] = e; sum += e; }
+    }
+    red[lane] = sum;
+    barrier();
+    for (uint st = 16u; st > 0u; st >>= 1u) { if (l32 < st) red[lane] += red[lane + st]; barrier(); }
+    if (on && l32 == 0u) lh[hi] = red[lane];
+    barrier();
+    float o[HPW];
+    [[unroll]] for (uint i = 0u; i < HPW; i++) o[i] = 0.0;
+    uint j = 0u;
+    for (; j + 4u <= count; j += 4u) {   // four values in flight
+        float v0 = VC[rows[j] + lane], v1 = VC[rows[j + 1u] + lane], v2 = VC[rows[j + 2u] + lane], v3 = VC[rows[j + 3u] + lane];
+        [[unroll]] for (uint i = 0u; i < HPW; i++) o[i] += s[i][j] * v0 + s[i][j + 1u] * v1 + s[i][j + 2u] * v2 + s[i][j + 3u] * v3;
+    }
+    for (; j < count; j++) {
+        float v = VC[rows[j] + lane];
+        [[unroll]] for (uint i = 0u; i < HPW; i++) o[i] += s[i][j] * v;
+    }
+    [[unroll]] for (uint i = 0u; i < HPW; i++) {
+        uint out0 = ((PCOL * 16u + h0 + i) * 17u + c) * 258u;
+        PART[out0 + 2u + lane] = o[i];
+        if (lane == 0u) { PART[out0] = mh[i]; PART[out0 + 1u] = lh[i]; }
+    }
+}

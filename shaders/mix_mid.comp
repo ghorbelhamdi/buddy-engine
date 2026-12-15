@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Stream mixing, step 3 (one workgroup of 256 per column): gains = 2 sigmoid(down[256 + j] / 4) (inject only),
+// h = silu(down[0..255] / 4), quantized to int8 per 32 for the Q4_K up projection (8 groups).
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Db { float D[]; };      // down [col][stride]
+layout(set=0,binding=1,std430) writeonly buffer Gb { float G[]; };     // gains [col][4]
+layout(set=0,binding=2,std430) writeonly buffer Qb { uint Q[]; };      // int8 [col][256]
+layout(set=0,binding=3,std430) writeonly buffer QSb { float QS[]; };   // [col][8]
+layout(set=0,binding=4,std430) writeonly buffer QSUMb { int QSUM[]; };
+layout(push_constant) uniform P { uint stride; uint inject; } p;
+shared float h[256];
+shared float peak[256];
+shared int q[256];
+void main() {
+    uint lane = gl_LocalInvocationID.x, col = gl_WorkGroupID.x;
+    float x = D[col * p.stride + lane] * 0.25;
+    float v = x / (1.0 + exp(-x));
+    h[lane] = v; peak[lane] = abs(v);
+    if (p.inject != 0u && lane < 4u) G[col * 4u + lane] = 2.0 / (1.0 + exp(-D[col * p.stride + 256u + lane] * 0.25));
+    barrier();
+    uint g = lane / 32u, l = lane % 32u;
+    for (uint step = 16u; step > 0u; step >>= 1u) { if (l < step) peak[lane] = max(peak[lane], peak[lane + step]); barrier(); }
+    float d = peak[g * 32u] / 127.0;
+    int qi = d > 0.0 ? int(clamp(sign(v) * floor(abs(v) / d + 0.5), -127.0, 127.0)) : 0;
+    q[lane] = qi;
+    barrier();
+    if (lane < 64u) {
+        uint w = lane;
+        Q[col * 64u + w] = (uint(q[w * 4u]) & 255u) | ((uint(q[w * 4u + 1u]) & 255u) << 8u) |
+                           ((uint(q[w * 4u + 2u]) & 255u) << 16u) | ((uint(q[w * 4u + 3u]) & 255u) << 24u);
+    }
+    if (l == 0u) {
+        int s = 0;
+        for (uint k = 0u; k < 32u; k++) s += q[g * 32u + k];
+        QS[col * 8u + g] = d; QSUM[col * 8u + g] = s;
+    }
+}

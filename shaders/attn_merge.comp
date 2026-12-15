@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Full attention, step 2b (one workgroup per query head): y[d] = sum_c o_c[d] e^(m_c - M) / sum_c l_c e^(m_c - M),
+// then y *= sigmoid(gate).
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer QGb { float QG[]; };
+layout(set=0,binding=1,std430) readonly buffer PRb { float PART[]; };
+layout(set=0,binding=2,std430) writeonly buffer Yb { float Y[]; };
+layout(set=0,binding=4,std430) writeonly buffer QOb { uint QO[]; };      // int8 of the outputs, 32 per group
+layout(set=0,binding=5,std430) writeonly buffer QSOb { float QSO[]; };
+layout(set=0,binding=6,std430) writeonly buffer QSUMOb { int QSUMO[]; };
+#define QN 256u
+#include "quant_wg.glsl"
+
+layout(set=0,binding=3,std430) readonly buffer TOKb { uint TOK[]; };   // per column {pos, n, sel, chunks} (host-written)
+layout(push_constant) uniform PC { uint col0; } pcb;
+#define PCOL (pcb.col0 + gl_WorkGroupID.z)   // the column: a prompt batch dispatches all its columns at once (grid z)
+void main() {
+    uint h = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x, chunks = TOK[PCOL * 4u + 3u];
+    float M = -3.0e38;
+    for (uint c = 0u; c < chunks; c++) M = max(M, PART[((PCOL * 16u + h) * 17u + c) * 258u]);
+    float l = 0.0, y = 0.0;
+    for (uint c = 0u; c < chunks; c++) {
+        uint b = ((PCOL * 16u + h) * 17u + c) * 258u;
+        float w = exp(PART[b] - M);
+        l += PART[b + 1u] * w; y += PART[b + 2u + lane] * w;
+    }
+    float g = QG[PCOL * 8192u + h * 512u + 256u + lane];
+    float yo = (y / l) * (1.0 / (1.0 + exp(-g)));
+    Y[PCOL * 4096u + h * 256u + lane] = yo;
+    quant_wg(yo, lane, PCOL * 128u + h * 8u);   // int8 per 32 for the output projection
+}

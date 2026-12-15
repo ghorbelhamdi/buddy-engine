@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// MoE router for one token, after f32_matvec wrote the 256 scores: top 8 (higher score first, ties to the lower expert id,
+// as the CPU's partial_sort), softmax over the 8, and the shared expert's gate sigmoid(ws . x). One workgroup of 256.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Rb { float SC[]; };     // scores [256] (from f32_matvec)
+layout(set=0,binding=1,std430) readonly buffer SGb { float WS[]; };    // [2048]
+layout(set=0,binding=2,std430) readonly buffer Xb { float X[]; };      // [2048]
+layout(set=0,binding=3,std430) writeonly buffer Ob { uint RO[]; };   // per column 32 words: ids 0..7, coefficients 8..15, share 16
+shared float xs[2048];
+shared float score[256];
+shared uint chosen[8];
+shared float red[256];
+void main() {
+    uint e = gl_LocalInvocationID.x, c = gl_WorkGroupID.x;   // one workgroup per column
+    for (uint i = e; i < 2048u; i += 256u) xs[i] = X[c * 2048u + i];
+    barrier();
+    float sg = 0.0;
+    for (uint i = e; i < 2048u; i += 256u) sg += WS[i] * xs[i];
+    score[e] = SC[c * 256u + e]; red[e] = sg;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) { if (e < st) red[e] += red[e + st]; barrier(); }
+    // rank of expert e: experts scoring higher, or equal with a lower id (the CPU's partial_sort order); the 8 lowest
+    // ranks are the selection in order. One pass instead of 8 argmax rounds.
+    uint rank = 0u;
+    float se = score[e];
+    for (uint j = 0u; j < 256u; j++) { float sj = score[j]; rank += (sj > se || (sj == se && j < e)) ? 1u : 0u; }
+    if (rank < 8u) chosen[rank] = e;
+    barrier();
+    if (e == 0u) {
+        float m = score[chosen[0]], total = 0.0, ex[8];
+        for (uint k = 0u; k < 8u; k++) m = max(m, score[chosen[k]]);
+        for (uint k = 0u; k < 8u; k++) { ex[k] = exp(score[chosen[k]] - m); total += ex[k]; }
+        for (uint k = 0u; k < 8u; k++) { RO[c * 32u + k] = chosen[k]; RO[c * 32u + 8u + k] = floatBitsToUint(ex[k] / total); }
+        RO[c * 32u + 16u] = floatBitsToUint(1.0 / (1.0 + exp(-red[0])));
+    }
+}

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// o[i] = up[i] * silu(gate[i])
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Gb { float GT[]; };
+layout(set=0,binding=1,std430) readonly buffer Ub { float UP[]; };
+layout(set=0,binding=2,std430) writeonly buffer Ob { float O[]; };
+layout(set=0,binding=3,std430) writeonly buffer QOb { uint QO[]; };      // int8 of the outputs, 32 per group
+layout(set=0,binding=4,std430) writeonly buffer QSOb { float QSO[]; };
+layout(set=0,binding=5,std430) writeonly buffer QSUMOb { int QSUMO[]; };
+#define QN 256u
+#include "quant_wg.glsl"
+
+layout(push_constant) uniform P { uint n; } p;
+void main() {   // n a multiple of 256; also the int8 per 32 of the outputs
+    uint i = gl_GlobalInvocationID.x;
+    float g = GT[i], o = UP[i] * (g / (1.0 + exp(-g)));
+    O[i] = o;
+    quant_wg(o, gl_LocalInvocationID.x, gl_WorkGroupID.x * 8u);
+}

@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// part[route][r] = down_r(h_route) for the routes of one expert over a prompt chunk: WG rows a workgroup (one
+// invocation a row) for TC routes, each weight block fetched once for them. L as in moe_gate_up_group.
+#ifndef WG
+#define WG 128u
+#endif
+#ifndef TC
+#define TC 4u
+#endif
+layout(local_size_x=WG) in;
+layout(set=0,binding=0,std430) readonly buffer Lb { uint L[]; };
+layout(set=0,binding=1,std430) readonly buffer HQb { uint HQ[]; };
+layout(set=0,binding=2,std430) readonly buffer HSb { float HS[]; };
+layout(set=0,binding=3,std430) readonly buffer HSUMb { int HSUM[]; };
+layout(set=0,binding=4,std430) writeonly buffer Pb { float PART[]; };   // [route][rows] unweighted
+layout(set=0,binding=5,std430) readonly buffer Wb { uint W[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint first; uint count; uint down; uint unused; } p;   // rows 2048, blocks 8
+shared uint sx[TC * 128u];
+shared float shs[TC * 8u];
+shared int shsum[TC * 8u];
+shared uint route[TC];
+void main() {
+    uint lane = gl_LocalInvocationID.x, at = gl_WorkGroupID.y * TC;
+    uint n = min(TC, p.count - at);
+    if (lane < n) route[lane] = L[p.first + at + lane];
+    barrier();
+    for (uint t = 0u; t < n; t++) {
+        for (uint i = lane; i < p.blocks * 16u; i += WG) sx[t * 128u + i] = HQ[route[t] * p.blocks * 16u + i];
+        if (lane < p.blocks) { shs[t * 8u + lane] = HS[route[t] * p.blocks + lane]; shsum[t * 8u + lane] = HSUM[route[t] * p.blocks + lane]; }
+    }
+    barrier();
+    uint row = gl_WorkGroupID.x * WG + lane;
+    if (row >= p.rows) return;
+    float part[TC];
+    [[unroll]] for (uint t = 0u; t < TC; t++) part[t] = 0.0;
+    uint db = p.down + row * p.blocks * 5u;
+    for (uint b = 0u; b < p.blocks; b++) {
+        float sd = uintBitsToFloat(W[db + b * 5u]);
+        int cd[16];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint w = W[db + b * 5u + 1u + k];
+            [[unroll]] for (uint f = 0u; f < 4u; f++) cd[4u * f + k] = int((w >> (2u * f)) & 0x03030303u);
+        }
+        [[unroll]] for (uint t = 0u; t < TC; t++) {
+            if (t >= n) continue;
+            uint xb = t * 128u + b * 16u;
+            int d = 0;
+            [[unroll]] for (uint j = 0u; j < 16u; j++) d += dotPacked4x8EXT(cd[j], int(sx[xb + j]));
+            part[t] += float(2 * d - 3 * shsum[t * 8u + b]) * (sd * shs[t * 8u + b]);
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < TC; t++) if (t < n) PART[route[t] * p.rows + row] = part[t];
+}

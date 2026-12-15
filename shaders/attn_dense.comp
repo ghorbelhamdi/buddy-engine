@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Full attention, step 2 (one workgroup per query head, 16): scores over the n visible keys (all positions 0..pos, or
+// the ids in SEL when sel != 0), divided by 16, softmax, weighted sum of values, times sigmoid(gate). Query head h
+// reads key/value head h / 8 (dims 256 (h/8) .. +256).
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer QGb { float QG[]; };
+layout(set=0,binding=1,std430) readonly buffer KCb { float KC[]; };
+layout(set=0,binding=2,std430) readonly buffer VCb { float VC[]; };
+layout(set=0,binding=3,std430) readonly buffer SLb { uint SEL[]; };
+layout(set=0,binding=4,std430) buffer SCb { float SC[]; };              // scratch scores [16][ctx]
+layout(set=0,binding=5,std430) writeonly buffer Yb { float Y[]; };      // [4096]
+layout(push_constant) uniform P { uint n; uint sel; uint ctx; } p;
+shared float q[256];
+shared float red[256];
+void main() {
+    uint h = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x, base = (h / 8u) * 256u;
+    q[lane] = QG[h * 512u + lane];
+    barrier();
+    float mx = -3.0e38;
+    for (uint j = lane; j < p.n; j += 256u) {
+        uint row = (p.sel != 0u ? SEL[j] : j) * 512u + base;
+        float s = 0.0;
+        for (uint d = 0u; d < 256u; d++) s += q[d] * KC[row + d];
+        s /= 16.0;
+        SC[h * p.ctx + j] = s; mx = max(mx, s);
+    }
+    red[lane] = mx;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) { if (lane < s) red[lane] = max(red[lane], red[lane + s]); barrier(); }
+    mx = red[0];
+    barrier();
+    float tot = 0.0;
+    for (uint j = lane; j < p.n; j += 256u) { float e = exp(SC[h * p.ctx + j] - mx); SC[h * p.ctx + j] = e; tot += e; }
+    red[lane] = tot;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) { if (lane < s) red[lane] += red[lane + s]; barrier(); }
+    tot = red[0];
+    memoryBarrierBuffer();
+    barrier();
+    float y = 0.0;
+    for (uint j = 0u; j < p.n; j++) y += (SC[h * p.ctx + j] / tot) * VC[(p.sel != 0u ? SEL[j] : j) * 512u + base + lane];
+    float g = QG[h * 512u + 256u + lane];
+    Y[h * 256u + lane] = y * (1.0 / (1.0 + exp(-g)));
+}

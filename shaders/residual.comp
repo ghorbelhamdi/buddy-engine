@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// streams[i] += gain[i / 2048] * y[i % 2048] (Reference::combine), 8192 streams values.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) buffer Hb { float H[]; };
+layout(set=0,binding=1,std430) readonly buffer Gb { float G[]; };
+layout(set=0,binding=2,std430) readonly buffer Yb { float Y[]; };
+void main() {   // grid y = column
+    uint i = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    if (i < 8192u) H[c * 8192u + i] += G[c * 4u + i / 2048u] * Y[c * 2048u + i % 2048u];
+}

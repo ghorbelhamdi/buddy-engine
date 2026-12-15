@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// DeltaNet step 2 (one token): for value head h (workgroup) and state row j (lane), with k-head h % 16:
+//   decay = exp(a_h * softplus(dt_h + ba[32+h])), beta = sigmoid(ba[h])
+//   diff = beta * (v[128h+j] - (mem_j . k) * decay); mem_j' = mem_j * decay + diff * k; y_j = (mem_j' . q) / sqrt(128)
+// then RMS norm of y over the head with weight NW (128) and y *= sigmoid(z[8192 + 128h + j]).
+// The new state goes to MO (equal to MI for an in-place step, a separate buffer for a tentative step).
+// Four lanes a state row (32 values each, read once as 16-byte vectors and kept in registers between the two dot
+// products): one pass over the state instead of two, and neighbouring lanes read neighbouring memory.
+layout(local_size_x=512) in;
+layout(set=0,binding=0,std430) readonly buffer QKVb { float QKV[]; };     // [8192]: q 0..2047, k 2048..4095, v 4096..
+layout(set=0,binding=1,std430) readonly buffer Zb { float Z[]; };         // projection output [12288] (gate at 8192..)
+layout(set=0,binding=2,std430) readonly buffer BAb { float BA[]; };       // [64]
+layout(set=0,binding=3,std430) readonly buffer Pb { float PRM[]; };       // a[32], dt[32], nw[128]
+layout(set=0,binding=4,std430) readonly buffer MIb { vec4 MI[]; };        // [32][128][128]
+layout(set=0,binding=5,std430) writeonly buffer MOb { vec4 MO[]; };
+layout(set=0,binding=6,std430) writeonly buffer Yb { float Y[]; };        // [4096]
+layout(set=0,binding=7,std430) writeonly buffer QOb { uint QO[]; };      // int8 of the outputs, 32 per group
+layout(set=0,binding=8,std430) writeonly buffer QSOb { float QSO[]; };
+layout(set=0,binding=9,std430) writeonly buffer QSUMOb { int QSUMO[]; };
+#define QN 128u
+#include "quant_wg.glsl"
+// quant_wg for a workgroup of four lanes a value: every lane takes part in the barriers, lane 0 of each four works
+void quant_wg4(float v, uint lane, uint q, uint goff) {
+    uint k = lane % 32u;
+    if (q == 0u) qw_peak[lane] = abs(v);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) { if (q == 0u && k < s) qw_peak[lane] = max(qw_peak[lane], qw_peak[lane + s]); barrier(); }
+    float d = qw_peak[lane - k] / 127.0;
+    int qi = d > 0.0 ? int(clamp(sign(v) * floor(abs(v) / d + 0.5), -127.0, 127.0)) : 0;
+    if (q == 0u) qw_val[lane] = qi;
+    barrier();
+    uint g = goff + lane / 32u, first = lane - k;
+    if (q == 0u && k < 8u) {
+        uint o = first + 4u * k;
+        QO[g * 8u + k] = (uint(qw_val[o]) & 255u) | ((uint(qw_val[o + 1u]) & 255u) << 8u) |
+                         ((uint(qw_val[o + 2u]) & 255u) << 16u) | ((uint(qw_val[o + 3u]) & 255u) << 24u);
+    }
+    if (q == 0u && k == 0u) {
+        int sum = 0;
+        for (uint i = 0u; i < 32u; i++) sum += qw_val[first + i];
+        QSO[g] = d; QSUMO[g] = sum;
+    }
+}
+
+layout(push_constant) uniform PC { uint col; } pc;   // column offsets of QKV, Z, BA, Y
+shared float qs[128], ks[128], red[128], part[512];
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, j = t / 4u, q = t % 4u, kh = h % 16u;
+    uint vo = pc.col * 8192u, zo = pc.col * 12288u, bo = pc.col * 64u;
+    if (t < 128u) { qs[t] = QKV[vo + kh * 128u + t]; ks[t] = QKV[vo + 2048u + kh * 128u + t]; }
+    barrier();
+    float alpha = PRM[32u + h] + BA[bo + 32u + h];
+    float decay = exp(PRM[h] * (alpha > 20.0 ? alpha : log(1.0 + exp(alpha))));
+    float beta = 1.0 / (1.0 + exp(-BA[bo + h]));
+    uint base = ((h * 128u + j) * 128u + q * 32u) / 4u, l0 = q * 32u;
+    vec4 m[8];
+    float mk = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        m[i] = MI[base + i];
+        mk += dot(m[i], vec4(ks[l0 + 4u * i], ks[l0 + 4u * i + 1u], ks[l0 + 4u * i + 2u], ks[l0 + 4u * i + 3u]));
+    }
+    part[t] = mk;
+    barrier();
+    mk = (part[4u * j] + part[4u * j + 1u]) + (part[4u * j + 2u] + part[4u * j + 3u]);
+    float diff = beta * (QKV[vo + 4096u + 128u * h + j] - mk * decay);
+    float yq = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        vec4 kv = vec4(ks[l0 + 4u * i], ks[l0 + 4u * i + 1u], ks[l0 + 4u * i + 2u], ks[l0 + 4u * i + 3u]);
+        m[i] = m[i] * decay + diff * kv;
+        MO[base + i] = m[i];
+        yq += dot(m[i], vec4(qs[l0 + 4u * i], qs[l0 + 4u * i + 1u], qs[l0 + 4u * i + 2u], qs[l0 + 4u * i + 3u]));
+    }
+    barrier();   // (every lane has read part for mk)
+    part[t] = yq;
+    barrier();
+    float y = ((part[4u * j] + part[4u * j + 1u]) + (part[4u * j + 2u] + part[4u * j + 3u])) / sqrt(128.0);
+    if (q == 0u) red[j] = y * y;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) { if (q == 0u && j < s) red[j] += red[j + s]; barrier(); }
+    y = y * (1.0 / sqrt(red[0] / 128.0 + 1e-6)) * PRM[64u + j];
+    float yo = y * (1.0 / (1.0 + exp(-Z[zo + 8192u + 128u * h + j])));
+    if (q == 0u) Y[pc.col * 4096u + 128u * h + j] = yo;
+    quant_wg4(yo, j, q, pc.col * 128u + 4u * h);   // int8 per 32 for the output projection
+}

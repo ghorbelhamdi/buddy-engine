@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// int8 per block of 64 for h: scale = absmax / 127, q = round half away from zero (as std::round on the CPU).
+// One workgroup per (slot, block). HQ packs 4 int8 per word in natural order.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Hb { float H[]; };
+layout(set=0,binding=1,std430) writeonly buffer HQb { uint HQ[]; };
+layout(set=0,binding=2,std430) writeonly buffer HSb { float HS[]; };
+layout(set=0,binding=3,std430) writeonly buffer HSUMb { int HSUM[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; } p;   // rows 512 -> blocks 8 per slot
+shared float peak[64];
+shared int q[64];
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = gl_WorkGroupID.y, b = gl_WorkGroupID.x;
+    float v = H[slot * p.rows + b * 64u + lane];
+    peak[lane] = abs(v);
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) { if (lane < step) peak[lane] = max(peak[lane], peak[lane + step]); barrier(); }
+    float scale = peak[0] / 127.0;
+    int qi = scale > 0.0 ? int(clamp(sign(v) * floor(abs(v) / scale + 0.5), -127.0, 127.0)) : 0;
+    q[lane] = qi;
+    barrier();
+    if (lane < 16u) {
+        uint packed = (uint(q[lane * 4u]) & 255u) | ((uint(q[lane * 4u + 1u]) & 255u) << 8u) |
+                      ((uint(q[lane * 4u + 2u]) & 255u) << 16u) | ((uint(q[lane * 4u + 3u]) & 255u) << 24u);
+        HQ[(slot * p.blocks + b) * 16u + lane] = packed;
+    }
+    if (lane == 0u) {
+        int s = 0;
+        for (int i = 0; i < 64; i++) s += q[i];
+        HS[slot * p.blocks + b] = scale;
+        HSUM[slot * p.blocks + b] = s;
+    }
+}
