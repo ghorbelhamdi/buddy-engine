@@ -38,6 +38,12 @@ inline std::string content(const Json& value) {
     }
     return out;
 }
+inline Call read_call(std::string id,std::string name,const Json& args) {
+    Call a{std::move(id),std::move(name),{}};
+    for(auto i=args.begin();i!=args.end();++i)
+        a.args.emplace_back(i.key(),i->is_string()?i->get<std::string>():spaced(*i));
+    return a;
+}
 struct Request {
     Chat chat;
     Json functions=Json::object();
@@ -72,6 +78,30 @@ struct Request {
             else if(chat.effort=="off") chat.effort="high";
         }
         expect(chat.effort=="off" || chat.effort=="low" || chat.effort=="high" || chat.effort=="xhigh");
+        // Qwen4's recommended sampling (its model card): thinking 1.0 / 0.95 / 20, no thinking 0.7 / 0.80 / 20 with a
+        // presence penalty of 1.5. A client's own values come first, as in the OpenAI API.
+        bool thinks=chat.effort!="off";
+        auto& sp=chat.sampling;
+        sp.temperature=thinks?1.0f:0.7f;
+        sp.top_p=thinks?0.95f:0.80f;
+        sp.top_k=20;
+        sp.presence=thinks?0.0f:1.5f;
+        auto number=[&](const char* key,double lo,double hi,auto& into) {
+            if(!b.contains(key) || b.at(key).is_null()) return;
+            expect(b.at(key).is_number());
+            double v=b.at(key).get<double>();
+            expect(v>=lo && v<=hi);
+            into=static_cast<std::remove_reference_t<decltype(into)>>(v);
+        };
+        number("temperature",0,2,sp.temperature);
+        number("top_p",0,1,sp.top_p);
+        number("top_k",0,1000,sp.top_k);
+        number("presence_penalty",-2,2,sp.presence);
+        if(b.contains("seed") && !b.at("seed").is_null()) {
+            expect(b.at("seed").is_number_integer());
+            sp.seed=b.at("seed").get<uint64_t>();
+        }
+        if(sp.top_p<=0) sp.temperature=0;   // (nothing left to draw from: the most likely token)
         auto choice=b.value("tool_choice","auto");
         expect(choice=="auto" || choice=="none");
         if(choice=="auto" && b.contains("tools") && !b["tools"].is_null()) {
@@ -108,13 +138,10 @@ struct Request {
                 expect(msg.role=="assistant" && m["tool_calls"].is_array());
                 for(auto& call:m["tool_calls"]) {
                     auto& f=call.at("function");
-                    Call a{call.value("id",""),f.at("name").get<std::string>(),{}};
                     auto args=f.at("arguments");
                     if(args.is_string()) args=parse(args.get_ref<const std::string&>());
                     expect(args.is_object());
-                    for(auto i=args.begin();i!=args.end();++i)
-                        a.args.emplace_back(i.key(),i->is_string()?i->get<std::string>():spaced(*i));
-                    msg.calls.push_back(std::move(a));
+                    msg.calls.push_back(read_call(call.value("id",""),f.at("name").get<std::string>(),args));
                 }
             }
             chat.messages.push_back(std::move(msg));
@@ -124,7 +151,7 @@ struct Request {
 
 // A tool call is returned as structured data only after the entire generated
 // tail closes cleanly. The engine never invokes a tool.
-inline Json decode_calls(View text,const Json& functions,const std::string& id) {
+inline Json decode_calls(View text,const Json& functions,const std::string& id,Message* answer=nullptr) {
     Json calls=Json::array();
     auto space=[&] {text.remove_prefix(std::min(text.size(),text.find_first_not_of(" \r\n\t")));};
     auto take=[&](View marker) {
@@ -181,7 +208,9 @@ inline Json decode_calls(View text,const Json& functions,const std::string& id) 
         if(!take("</function>")) return {};
         space();
         if(!take("</tool_call>")) return {};
-        calls.push_back({{"id","call_"+id+"_"+std::to_string(calls.size())},{"type","function"},
+        auto call_id="call_"+id+"_"+std::to_string(calls.size());
+        if(answer) answer->calls.push_back(read_call(call_id,name,args));
+        calls.push_back({{"id",call_id},{"type","function"},
                          {"function",{{"name",name},{"arguments",args.dump()}}}});
         space();
     }

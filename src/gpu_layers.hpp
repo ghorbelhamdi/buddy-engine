@@ -32,12 +32,21 @@ namespace spv {
 #include "spv_q5k_matvec8.inc"
 #include "spv_f32_matvec8.inc"
 #include "spv_q8_0_matvec8.inc"
+#include "spv_prompt_q4.inc"
+#include "spv_prompt_q5.inc"
+#include "spv_prompt_q5_pairs.inc"
+#include "spv_prompt_q5_short.inc"
+#include "spv_prompt_q8.inc"
+#include "spv_prompt_f32.inc"
 #include "spv_q4k_matvec_wide.inc"
 #include "spv_q5k_matvec_wide.inc"
 #include "spv_mix_combine.inc"
 #include "spv_quant32.inc"
 #include "spv_delta_conv.inc"
 #include "spv_delta_rec.inc"
+#include "spv_delta_conv8.inc"
+#include "spv_delta_rec8.inc"
+#include "spv_delta_finish.inc"
 #include "spv_residual.inc"
 #include "spv_f32_matvec.inc"
 #include "spv_router_topk.inc"
@@ -53,6 +62,7 @@ namespace spv {
 #include "spv_idx_select.inc"
 #include "spv_moe_gate_up_group.inc"
 #include "spv_attn_split_heads.inc"
+#include "spv_attn_prompt.inc"
 #ifndef SPLIT_HPW
 #define SPLIT_HPW 4
 #endif
@@ -76,11 +86,11 @@ private:
         std::vector<Buffer> weights;
         std::vector<std::string> names;
         Buffer conv, memory, conv_s, memory_s, keys, values, pending, pending_s, pooled;   // state (+ draft scratch)
-        std::array<std::vector<Step>, 3> steps;   // 1 column, 2 columns (the second a draft), MC columns (a prompt batch)
+        std::array<std::vector<Step>, 4> steps;   // 1, 2 (verification), 8 and optional 32 columns
     };
     VkDescriptorPool pool{};
     VkCommandBuffer cmd{};                          // per call: fix-ups, routed experts, residual add
-    std::array<std::array<VkCommandBuffer, 41>, 3> recorded{};   // [mode(columns)][layer, head = 40], recorded once (no head for a batch)
+    std::array<std::array<VkCommandBuffer, 41>, 4> recorded{};   // [mode(columns)][layer, head = 40], recorded once (no head for a batch)
     // A verification pair's full-attention layers with attn_split_heads instead of attn_split, for long contexts:
     // measured from a 3778-token prompt 4.1 against 6.0 ms a run, but slower with a short one (fewer workgroups).
     std::array<VkCommandBuffer, 40> recorded_long{};
@@ -90,13 +100,15 @@ private:
     VkQueryPool stamps{};   // BUDDY_GPU_STAMPS=1: GPU time of each submission (start, after experts, end)
     Kernel k_mix_norm, k_q8, k_mix_mid, k_q4k, k_q5k, k_mix_combine, k_quant, k_conv, k_rec, k_residual, k_f32, k_topk,
         k_swiglu, k_prep, k_split, k_merge, k_combine, k_pairs, k_dsum, k_q4k2, k_q5k2, k_f322, k_q4kw, k_q5kw, k_iq, k_iscore, k_isel,
-        k_q4k8, k_q5k8, k_f328, k_q88, k_q4k4, k_splith;
+        k_q4k8, k_q5k8, k_f328, k_q88, k_q4k4, k_splith, k_prompt, k_tile4, k_tile5, k_tile5_short, k_tile8, k_tilef, k_conv8, k_rec8, k_finish;
     // Columns of a prompt batch: every one a real token, all kept (no draft column, no scratch state). The weights are
     // read once for all of them, which is what makes reading a prompt faster than writing.
-    static constexpr uint32_t MC = uint32_t(gpu_batch);
-    static size_t mode(size_t C) { return C == 1 ? 0 : C == 2 ? 1 : 2; }
-    const Kernel& f32_kernel(uint32_t C) const { return C == MC ? k_f328 : C == 2 ? k_f322 : k_f32; }
-    VkDescriptorSet combine_set{};
+    const uint32_t MC = uint32_t(gpu_chunk_batch);
+    static size_t mode(size_t C) { return C == 1 ? 0 : C == 2 ? 1 : C == gpu_batch ? 2 : 3; }
+    const Kernel& f32_kernel(uint32_t C) const { return C > gpu_batch ? k_tilef : C == gpu_batch ? k_f328 : C == 2 ? k_f322 : k_f32; }
+    VkDescriptorSet combine_set{}, chunk_combine{};
+    Buffer CY;   // routed sums for a tile (g.y holds eight columns)
+    Buffer& chunk_y() { return MC > gpu_batch ? CY : g.y; }
     std::array<Layer, 40> layers;
     Layer head_layer;                      // output_hc mixing + vocabulary projection (output.weight in row chunks)
     Layer draft_layer;                     // MTP draft head: nextn.hc_head mixing of HD + the same vocabulary projection
@@ -107,7 +119,10 @@ private:
     // recorded per draft); then the draft head. observe: keys/values of a committed token only.
     Layer draft_block;
     std::vector<Step> draft_pre, draft_observe;
-    VkCommandBuffer pre_cmd{}, observe_cmd{};
+    VkCommandBuffer pre_cmd{}, observe_cmd{}, observe_group_cmd{};
+    struct DraftInput { Buffer e, previous, rope, tok; };
+    std::array<DraftInput, gpu_batch> draft_inputs8;
+    std::vector<Step> observe_group;
     Buffer E, HPREV, P, PQ, PS, PSUM, EG, EU, ES, ESQ, ESS, ESSUM, ED, DY;
     struct ExpertPart { size_t first = 0, count = 0; std::array<VkDescriptorSet, 3> sets{}; };   // gate, up, down
     std::vector<ExpertPart> expert_parts;
@@ -115,7 +130,7 @@ private:
     bool draft_ready = false;
     std::vector<Buffer> logit_parts;
     std::vector<size_t> part_rows;
-    // activations for up to two columns, shared by all layers (one layer runs at a time)
+    // activations for up to MC columns, shared by all layers (one layer runs at a time)
     Buffer H, N1, Q1, QS1, QSUM1, D1, G1, MQ1, MQS1, MQSUM1, GT1, X1, XQ, XS, XSUM, Z, BA, QKV, Y, YQ, YS, YSUM, YA;
     Buffer N2, Q2, QS2, QSUM2, D2, G2, MQ2, MQS2, MQSUM2, GT2, X2, SC, RO, X2Q, X2S, X2SUM, SGo, SUo, SW, SWQ, SWS, SWSUM, SHO;
     Buffer QG, KN, VN, RAW, ROPE, PART, TOK;   // TOK: per column {pos, n, sel, chunks}
@@ -223,19 +238,28 @@ private:
     // y = W x for C columns: x int8 per 32 in [c][cols] layout, y [c][rows]
     void matvec(std::vector<Step>& S, uint32_t C, const Tensor& t, const Buffer& w, const Buffer& q, const Buffer& qs, const Buffer& qsum, const Buffer& out) {
         uint32_t rows = uint32_t(t.rows), cols = uint32_t(t.dim[0]);
-        if (t.type == 8) { uint32_t l = q8_lanes(cols / 32); const Kernel& k8 = C == MC ? k_q88 : k_q8; S.push_back({&k8, set(k_q8, {&w, &q, &qs, &out}), {rows, cols / 32, cols / 4, rows, l, C}, (rows + 64 / l - 1) / (64 / l), 1}); }
+        if (C > gpu_batch) {
+            require(C == 32 && (t.type == 8 || t.type == 12 || t.type == 13), "gpu layers: prompt tile type");
+            const Kernel& k = t.type == 8 ? k_tile8 : t.type == 12 ? k_tile4 :
+                              cols == 256 && k_tile5_short.pipe ? k_tile5_short : k_tile5;
+            const uint32_t strip = t.type == 8 ? 2 : t.type == 12 ? 8 : 4;
+            auto ds = t.type == 8 ? set(k, {&w, &q, &qs, &out}) : set(k, {&w, &q, &qs, &qsum, &out});
+            S.push_back({&k, ds, {rows, cols / 32}, (rows + strip - 1) / strip, 1});
+            return;
+        }
+        if (t.type == 8) { uint32_t l = q8_lanes(cols / 32); const Kernel& k8 = C == gpu_batch ? k_q88 : k_q8; S.push_back({&k8, set(k_q8, {&w, &q, &qs, &out}), {rows, cols / 32, cols / 4, rows, l, C}, (rows + 64 / l - 1) / (64 / l), 1}); }
         else if (t.type == 12 || t.type == 13) {
             uint32_t l = k_lanes(cols / 256, uint32_t(t.type));
             // 1 column: inputs staged in shared memory up to 4096 columns, read through the caches beyond (the staging
             // array is sized for 4096: larger shared memory cut occupancy by half); 2 columns: always through the caches
             const bool wide = cols > 4096;
-            const Kernel& k = t.type == 12 ? (C == MC ? k_q4k8 : C == 2 ? k_q4k2 : wide ? k_q4kw : k_q4k)
-                                           : (C == MC ? k_q5k8 : C == 2 ? k_q5k2 : wide ? k_q5kw : k_q5k);
+            const Kernel& k = t.type == 12 ? (C == gpu_batch ? k_q4k8 : C == 2 ? k_q4k2 : wide ? k_q4kw : k_q4k)
+                                           : (C == gpu_batch ? k_q5k8 : C == 2 ? k_q5k2 : wide ? k_q5kw : k_q5k);
             // Q4_K with 8 columns in one kernel ran 11x slower than with 2 while its column loops were not unrolled
             // (the running sums went to memory); unrolled, one 8-column run takes 528 us against 2 x 286 for groups of
             // 4. BUDDY_Q4K_COLS=2 or 4: the batch's columns in groups of that many, each at its column offset.
             static const uint32_t per = getenv("BUDDY_Q4K_COLS") ? uint32_t(std::atoi(getenv("BUDDY_Q4K_COLS"))) : 8;
-            if (C == MC && t.type == 12 && (per == 2 || per == 4)) {
+            if (C == gpu_batch && t.type == 12 && (per == 2 || per == 4)) {
                 const Kernel& kn = per == 2 ? k_q4k2 : k_q4k4;
                 auto ds = set(kn, {&w, &q, &qs, &qsum, &out});
                 const uint32_t blocks = cols / 256;
@@ -288,10 +312,18 @@ private:
                 return floats(prm);
             });
             if (!L.conv.buffer) { L.conv = zeros(3 * 8192 * 4); L.memory = zeros(32 * 128 * 128 * 4); }
-            S.push_back({&k_conv, set(k_conv, {&Z, &L.conv, &TAPS, &QKV}), {0}, 64, 1});
-            S.push_back({&k_rec, set(k_rec, {&QKV, &Z, &BA, &PRM, &L.memory, &L.memory, &Y, &YQ, &YS, &YSUM}), {0}, 32, 1});
-            if (C == MC) {   // a prompt batch: each next column continues from the one before, in the real state
-                for (uint32_t c = 1; c < C; c++) {
+            if (C >= gpu_batch && k_rec8.pipe) {
+                auto conv = set(k_conv8, {&Z, &L.conv, &TAPS, &QKV});
+                auto rec = set(k_rec8, {&QKV, &BA, &PRM, &L.memory, &Y});
+                auto finish = set(k_finish, {&Z, &PRM, &Y, &YQ, &YS, &YSUM});
+                for (uint32_t c = 0; c < C; c += 8) {
+                    S.push_back({&k_conv8, conv, {c}, 64, 1});
+                    S.push_back({&k_rec8, rec, {c}, 128, 1});
+                    S.push_back({&k_finish, finish, {c}, 32, 8});
+                }
+            } else {
+                // A verification pair advances the real state only for column zero.
+                for (uint32_t c = 0; c < (C == 2 ? 1 : C); c++) {
                     S.push_back({&k_conv, set(k_conv, {&Z, &L.conv, &TAPS, &QKV}), {c}, 64, 1});
                     S.push_back({&k_rec, set(k_rec, {&QKV, &Z, &BA, &PRM, &L.memory, &L.memory, &Y, &YQ, &YS, &YSUM}), {c}, 32, 1});
                 }
@@ -308,7 +340,7 @@ private:
             auto [tk, WK] = add("attn_k"); matvec(S, C, tk, WK, XQ, XS, XSUM, KN);
             auto [tv, WV] = add("attn_v"); matvec(S, C, tv, WV, XQ, XS, XSUM, VN);
             auto [ti, WI] = add("indexer.k_proj");
-            S.push_back({&f32_kernel(C), set(k_f32, {&WI, &X1, &RAW}), {128, 2048, C}, 32, 1});
+            S.push_back({&f32_kernel(C), set(k_f32, {&WI, &X1, &RAW}), {128, 2048, C}, 32, C > gpu_batch ? 4u : 1u});
             auto& NW = weight(L, "attention norms", [&] {
                 Vec nw(640);
                 Vec wq = row(m.at(p + "attn_q_norm.weight")), wk = row(m.at(p + "attn_k_norm.weight")), wi = row(m.at(p + "indexer.k_norm.weight"));
@@ -327,12 +359,14 @@ private:
                 S.push_back({nullptr, VK_NULL_HANDLE, {}, 0, 0, &L.pending, &L.pending_s});
                 S.push_back({&k_prep, prep, {1}, 19, 1});
             }
-            if (C == MC) for (uint32_t c = 1; c < C; c++) S.push_back({&k_prep, prep, {c}, 19, 1});   // each appends its key
+            if (C >= gpu_batch) for (uint32_t c = 1; c < C; c++) S.push_back({&k_prep, prep, {c}, 19, 1});   // each appends its key
             indexer(L, S, C, m, p);
             auto split = set(k_split, {&QG, &L.keys, &L.values, &SEL, &PART, &TOK});
             auto merge = set(k_merge, {&QG, &PART, &Y, &TOK, &YQ, &YS, &YSUM});
-            if ((C == MC || C == 2) && !one_by_one()) {   // every column's keys are in: all columns at once (each reads up to its own)
-                if (C == MC && !getenv("BUDDY_ATTN_HEADS1"))   // a prompt batch: SPLIT_HPW heads that share keys a workgroup
+            if (C >= 2 && !one_by_one()) {   // every column's keys are in: all columns at once (each reads up to its own)
+                if (C >= gpu_batch && k_prompt.pipe)
+                    S.push_back({&k_prompt, split, {0}, 4, 17, nullptr, nullptr, C});
+                else if (C >= gpu_batch && !getenv("BUDDY_ATTN_HEADS1"))   // a prompt batch: SPLIT_HPW heads that share keys a workgroup
                     S.push_back({&k_splith, set(k_splith, {&QG, &L.keys, &L.values, &SEL, &PART, &TOK}), {0}, 16 / SPLIT_HPW, 17, nullptr, nullptr, C});
                 else S.push_back({&k_split, split, {0}, 16, 17, nullptr, nullptr, C});   // at most 2051 keys
                 S.push_back({&k_merge, merge, {0}, 16, 1, nullptr, nullptr, C});
@@ -346,7 +380,7 @@ private:
         mix(L, S, C, m, p, "hc_ffn", N2, Q2, QS2, QSUM2, D2, G2, MQ2, MQS2, MQSUM2, GT2, X2, X2Q, X2S, X2SUM);
         auto [tr, WR] = add("ffn_gate_inp");
         require(tr.rows == 256 && tr.dim[0] == 2048, "gpu layers: router shape");
-        S.push_back({&f32_kernel(C), set(k_f32, {&WR, &X2, &SC}), {256, 2048, C}, 64, 1});
+        S.push_back({&f32_kernel(C), set(k_f32, {&WR, &X2, &SC}), {256, 2048, C}, 64, C > gpu_batch ? 4u : 1u});
         auto [ts, WS] = add("ffn_gate_inp_shexp");
         S.push_back({&k_topk, set(k_topk, {&SC, &WS, &X2, &RO}), {0}, C, 1});
         auto [tg, WG] = add("ffn_gate_shexp"); matvec(S, C, tg, WG, X2Q, X2S, X2SUM, SGo);
@@ -391,7 +425,7 @@ private:
         auto q = set(k_iq, {&WQ, &X1, &IQ, &TOK});
         auto sc = set(k_iscore, {&IQ, &QN, &ROPE, &L.pooled, &TOK, &ISC});
         auto se = set(k_isel, {&ISC, &TOK, &SEL});
-        if ((C == MC || C == 2) && !one_by_one()) {   // a prompt batch or a verification pair: each kernel once for all its columns (grid z), no barriers between them
+        if (C >= 2 && !one_by_one()) {   // a prompt batch or a verification pair: each kernel once for all its columns (grid z), no barriers between them
             S.push_back({&k_iq, q, {0}, 128, 1, nullptr, nullptr, C});
             S.push_back({&k_iscore, sc, {0}, uint32_t(positions / 4 / 256), 1, nullptr, nullptr, C});
             S.push_back({&k_isel, se, {0}, 1, 1, nullptr, nullptr, C});
@@ -416,10 +450,10 @@ private:
         ED = zeros(8 * 2048 * 4); DY = zeros(2048 * 4);
         L.keys = g.make(positions * 512 * 4); L.values = g.make(positions * 512 * 4);
         L.pending = zeros(128 * 4); L.pending_s = zeros(128 * 4); L.pooled = zeros(positions / 4 * 128 * 4);
-        auto streams = [&](std::vector<Step>& S) {
+        auto streams = [&](std::vector<Step>& S, const Buffer& prev, const Buffer& emb) {
             auto& HN = weight(L, "hnorm", [&] { return floats(m.at(p + "nextn.hnorm.weight")); });
-            S.push_back({&k_mix_norm, set(k_mix_norm, {&HPREV, &HN, &N1, &Q1, &QS1, &QSUM1}), {0}, 32, 1});
-            S.push_back({&k_pairs, set(k_pairs, {&E, &N1, &P}), {0}, 16, 4});
+            S.push_back({&k_mix_norm, set(k_mix_norm, {&prev, &HN, &N1, &Q1, &QS1, &QSUM1}), {0}, 32, 1});
+            S.push_back({&k_pairs, set(k_pairs, {&emb, &N1, &P}), {0}, 16, 4});
             quant(S, 1, P, 4 * 4096, PQ, PS, PSUM);
             auto [te, WE] = add("nextn.eh_proj");
             require(te.type == 12 && te.rows == 2048 && te.dim[0] == 4096, "gpu layers: eh_proj");
@@ -436,18 +470,24 @@ private:
         });
         auto prep = set(k_prep, {&QG, &KN, &VN, &RAW, &NW, &ROPE, &L.keys, &L.values, &L.pending, &L.pooled, &TOK});
         // observe: keys and values of a committed position
-        {
-            auto& S = draft_observe;
-            streams(S);
+        auto observe = [&](std::vector<Step>& S, const Buffer& prev, const Buffer& emb, VkDescriptorSet append) {
+            streams(S, prev, emb);
             auto [tk, WK] = add("attn_k"); matvec(S, 1, tk, WK, XQ, XS, XSUM, KN);
             auto [tv, WV] = add("attn_v"); matvec(S, 1, tv, WV, XQ, XS, XSUM, VN);
             auto [ti, WI] = add("indexer.k_proj");
             S.push_back({&k_f32, set(k_f32, {&WI, &X1, &RAW}), {128, 2048, 1}, 32, 1});
-            S.push_back({&k_prep, prep, {0}, 19, 1});
+            S.push_back({&k_prep, append, {0}, 19, 1});
+        };
+        observe(draft_observe, HPREV, E, prep);
+        // Same steps and scratch, in order. Only the host inputs need separate buffers.
+        if (draft_group) for (auto& in : draft_inputs8) {
+            in = {g.make(E.size), g.make(HPREV.size), g.make(128 * 4), g.make(16)};
+            auto append = set(k_prep, {&QG, &KN, &VN, &RAW, &NW, &in.rope, &L.keys, &L.values, &L.pending, &L.pooled, &in.tok});
+            observe(observe_group, in.previous, in.e, append);
         }
         // predict, up to the router and the shared expert
         auto& S = draft_pre;
-        streams(S);
+        streams(S, HPREV, E);
         auto [tq, WQ] = add("attn_q"); matvec(S, 1, tq, WQ, XQ, XS, XSUM, QG);
         auto [tk, WK] = add("attn_k"); matvec(S, 1, tk, WK, XQ, XS, XSUM, KN);
         auto [tv, WV] = add("attn_v"); matvec(S, 1, tv, WV, XQ, XS, XSUM, VN);
@@ -522,7 +562,7 @@ public:
     double wait_seconds = 0;
 
     GpuLayers(GpuExperts& gpu, const Model& m) : g(gpu) {
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40 * 240 * 10};   // (three step lists a layer)
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40 * 240 * 10};   // (up to four step lists a layer)
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 40 * 240; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
         g.check(g.CreateDescriptorPool(g.device, &dpi, nullptr, &pool), "gpu layers: pool");
         k_mix_norm = kernel(spv::spv_mix_norm, 6, 4); k_q8 = kernel(spv::spv_q8_0_matvec, 4, 24); k_mix_mid = kernel(spv::spv_mix_mid, 5, 8);
@@ -535,8 +575,25 @@ public:
         k_quant = kernel(spv::spv_quant32, 4, 4); k_conv = kernel(spv::spv_delta_conv, 4, 4); k_rec = kernel(spv::spv_delta_rec, 10, 4);
         k_residual = kernel(spv::spv_residual, 3, 4); k_f32 = kernel(spv::spv_f32_matvec, 3, 12); k_topk = kernel(spv::spv_router_topk, 4, 4);
         k_swiglu = kernel(spv::spv_swiglu, 6, 4); k_prep = kernel(spv::spv_attn_prep, 11, 4); k_split = kernel(spv::spv_attn_split, 6, 4); k_splith = kernel(spv::spv_attn_split_heads, 6, 4);
+        if (const char* v = getenv("BUDDY_ATTN_VEC"); v && View(v) == "1" && !one_by_one() && !getenv("BUDDY_ATTN_HEADS1"))
+            k_prompt = kernel(spv::spv_attn_prompt, 6, 4);
         k_merge = kernel(spv::spv_attn_merge, 7, 4); k_combine = kernel(spv::spv_ffn_combine, 5, 4);
         k_pairs = kernel(spv::spv_draft_pairs, 3, 4); k_dsum = kernel(spv::spv_draft_sum, 3, 4);
+        if (MC > gpu_batch) {
+            k_tile4 = kernel(spv::spv_prompt_q4, 5, 8);
+            if (const char* v = getenv("BUDDY_Q5_PAIRS"); v && View(v) == "1") {
+                k_tile5 = kernel(spv::spv_prompt_q5_pairs, 5, 8);
+                k_tile5_short = kernel(spv::spv_prompt_q5_short, 5, 8);
+            } else k_tile5 = kernel(spv::spv_prompt_q5, 5, 8);
+            k_tile8 = kernel(spv::spv_prompt_q8, 4, 8);
+            k_tilef = kernel(spv::spv_prompt_f32, 3, 12);
+            CY = zeros(MC * 2048 * 4);
+        }
+        if (const char* v = getenv("BUDDY_DELTA_BLOCK"); v && View(v) == "8") {
+            k_conv8 = kernel(spv::spv_delta_conv8, 4, 4);
+            k_rec8 = kernel(spv::spv_delta_rec8, 5, 4);
+            k_finish = kernel(spv::spv_delta_finish, 6, 4);
+        }
         H = zeros(MC * 8192 * 4);
         for (auto* b : {&N1, &N2, &GT1, &GT2}) *b = zeros(MC * 8192 * 4);
         for (auto* b : {&Q1, &Q2}) *b = zeros(MC * 8192);
@@ -558,7 +615,8 @@ public:
         SCP = zeros(MC * 256 * 4); ROP = zeros(MC * 32 * 4);
         for (int i = 0; i < 40; i++) {
             layers[i].weights.reserve(32);   // stable addresses for the descriptor sets
-            build(i, m, 1); build(i, m, 2); build(i, m, MC);
+            build(i, m, 1); build(i, m, 2); build(i, m, gpu_batch);
+            if (MC > gpu_batch) build(i, m, MC);
             for (auto& w : layers[i].weights) weight_bytes += w.size;
         }
         predict = getenv("BUDDY_PREDICT") != nullptr;   // 35% of predicted reads used so far: off until it pays
@@ -587,6 +645,7 @@ public:
         build_draft_block(m);
         for (auto& w : draft_block.weights) weight_bytes += w.size;
         combine_set = set(k_combine, {&H, &G2, &SHO, &g.y, &RO});
+        chunk_combine = MC > gpu_batch ? set(k_combine, {&H, &G2, &SHO, &CY, &RO}) : combine_set;
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cbai.commandPool = g.cpool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
         g.check(g.AllocateCommandBuffers(g.device, &cbai, &cmd), "gpu layers: command buffer");
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -594,29 +653,33 @@ public:
         if (getenv("BUDDY_GPU_STAMPS")) {
             detail = std::atoi(getenv("BUDDY_GPU_STAMPS")) >= 2;
             for (auto [k, name] : std::initializer_list<std::pair<const Kernel*, const char*>>{{&k_mix_norm, "mix_norm"}, {&k_q8, "q8"},
+                     {&k_tile4, "q4k"}, {&k_tile5, "q5k"}, {&k_tile5_short, "q5k"}, {&k_tile8, "q8"}, {&k_tilef, "f32"},
                      {&k_q88, "q8"}, {&k_mix_mid, "mix_mid"}, {&k_q4k, "q4k"}, {&k_q4k2, "q4k"}, {&k_q4k8, "q4k"}, {&k_q4kw, "q4k wide"},
                      {&k_q5k, "q5k"}, {&k_q5k2, "q5k"}, {&k_q5k8, "q5k"}, {&k_q4k4, "q4k"}, {&k_q5kw, "q5k wide"}, {&k_mix_combine, "mix_combine"},
+                     {&k_conv8, "delta_conv8"}, {&k_rec8, "delta_rec8"}, {&k_finish, "delta_finish"},
                      {&k_quant, "quant"}, {&k_conv, "delta_conv"}, {&k_rec, "delta_rec"}, {&k_residual, "residual"}, {&k_f32, "f32"},
                      {&k_f322, "f32"}, {&k_f328, "f32"}, {&k_topk, "router_topk"}, {&k_swiglu, "swiglu"}, {&k_prep, "attn_prep"},
-                     {&k_split, "attn_split"}, {&k_splith, "attn_split"}, {&k_merge, "attn_merge"}, {&k_iq, "idx_q"}, {&k_iscore, "idx_score"}, {&k_isel, "idx_select"}})
+                     {&k_split, "attn_split"}, {&k_splith, "attn_split"}, {&k_prompt, "attn_split"}, {&k_merge, "attn_merge"}, {&k_iq, "idx_q"}, {&k_iscore, "idx_score"}, {&k_isel, "idx_select"}})
                 kernel_names[k] = name;
             VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 3 + detail_max;
             g.check(g.CreateQueryPool(g.device, &qpi, nullptr, &stamps), "gpu layers: query pool");
         }
-        for (auto [c, list] : {std::pair{&draft_cmd, &draft_layer.steps[0]}, std::pair{&pre_cmd, &draft_pre}, std::pair{&observe_cmd, &draft_observe}}) {
+        for (auto [c, list] : {std::pair{&draft_cmd, &draft_layer.steps[0]}, std::pair{&pre_cmd, &draft_pre}, std::pair{&observe_cmd, &draft_observe},
+                               std::pair{&observe_group_cmd, &observe_group}}) {
+            if (list->empty()) continue;
             g.check(g.AllocateCommandBuffers(g.device, &cbai, c), "gpu layers: command buffer");
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             g.BeginCommandBuffer(*c, &bi);
             steps(*c, *list);
             g.EndCommandBuffer(*c);
         }
-        for (size_t C = 0; C < 3; C++) {
+        for (size_t C = 0; C <= mode(MC); C++) {
             cbai.commandBufferCount = uint32_t(recorded[C].size());
             g.check(g.AllocateCommandBuffers(g.device, &cbai, recorded[C].data()), "gpu layers: command buffers");
             for (size_t i = 0; i < recorded[C].size(); i++) {
                 VkCommandBuffer c = recorded[C][i];
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-                if (C == 2) bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;   // (once for every group of a chunk: run_layer)
+                if (C == mode(MC)) bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;   // (once for every group of a chunk: run_layer)
                 g.BeginCommandBuffer(c, &bi);
                 if (i < 40 || C < 2) steps(c, (i < 40 ? layers[i] : head_layer).steps[C], detail && i < 40);   // (a batch has no head)
                 if (stamps) g.CmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 2);
@@ -653,6 +716,8 @@ public:
     VkCommandBuffer to_host{};   // last in every submission: what it wrote becomes visible to the CPU
     GpuLayers(const GpuLayers&) = delete;
 
+    // each kernel's GPU time and runs so far (BUDDY_GPU_STAMPS=2), for a request's timing (session.hpp)
+    const std::map<std::string, std::pair<double, size_t>>& kernels() const { return kernel_seconds; }
     void kernel_report() const {
         if (!detail) return;
         std::vector<std::pair<std::string, std::pair<double, size_t>>> rows(kernel_seconds.begin(), kernel_seconds.end());
@@ -686,6 +751,11 @@ public:
     // Room for a chunk of `groups` groups from position `base`: the kept buffers, every group's positions (CT, CR) and
     // the per-group command buffers run_layer() submits around the recorded layer (restore + routed sums + combine;
     // keep).
+    void chunk_position(size_t grp, size_t base) {
+        cols_now = MC; pos_now = base + grp * MC;
+        std::memcpy(TOK.data, CT.data + grp * TOK.size, TOK.size);
+        std::memcpy(ROPE.data, CR.data + grp * ROPE.size, ROPE.size);
+    }
     void chunk_begin(size_t groups, size_t base) {
         const size_t most = (prompt_chunk + MC - 1) / MC;
         require(groups >= 1 && groups <= most, "gpu layers: chunk groups");
@@ -711,11 +781,11 @@ public:
                 for (const Buffer* b : {&H, &G2, &SHO, &RO}) { VkBufferCopy r{at, 0, b->size}; g.CmdCopyBuffer(pre[grp], CS.buffer, b->buffer, 1, &r); at += b->size; }
                 { VkBufferCopy r{grp * TOK.size, 0, TOK.size}; g.CmdCopyBuffer(pre[grp], CT.buffer, TOK.buffer, 1, &r); }
                 { VkBufferCopy r{grp * ROPE.size, 0, ROPE.size}; g.CmdCopyBuffer(pre[grp], CR.buffer, ROPE.buffer, 1, &r); }
-                { VkBufferCopy r{grp * MC * 2048 * 4, 0, MC * 2048 * 4}; g.CmdCopyBuffer(pre[grp], GY.buffer, g.y.buffer, 1, &r); }
+                { VkBufferCopy r{grp * MC * 2048 * 4, 0, MC * 2048 * 4}; g.CmdCopyBuffer(pre[grp], GY.buffer, chunk_y().buffer, 1, &r); }
                 barrier(pre[grp]);
                 uint32_t zero = 0;
                 g.CmdBindPipeline(pre[grp], VK_PIPELINE_BIND_POINT_COMPUTE, k_combine.pipe);
-                g.CmdBindDescriptorSets(pre[grp], VK_PIPELINE_BIND_POINT_COMPUTE, k_combine.pl, 0, 1, &combine_set, 0, nullptr);
+                g.CmdBindDescriptorSets(pre[grp], VK_PIPELINE_BIND_POINT_COMPUTE, k_combine.pl, 0, 1, &chunk_combine, 0, nullptr);
                 g.CmdPushConstants(pre[grp], k_combine.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &zero);
                 g.CmdDispatch(pre[grp], 32, MC, 1);
                 g.EndCommandBuffer(pre[grp]);
@@ -755,16 +825,16 @@ public:
             auto start = std::chrono::steady_clock::now();
             submit_groups(i, at, at + n);
             double each = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / double(n);
-            per_submit = std::clamp<size_t>(size_t(0.25 / std::max(each, 1e-5)), 4, pre.size());
+            per_submit = std::clamp<size_t>(size_t(0.25 / std::max(each, 1e-5)), 4 * gpu_batch / MC, pre.size());
             at += n;
         }
     }
-    size_t per_submit = 16;   // groups
+    size_t per_submit = 16 * gpu_batch / MC;   // groups
     void submit_groups(int i, size_t from, size_t to) {
         cols_now = MC;
         std::vector<VkCommandBuffer> list;
         list.reserve(3 * (to - from));
-        for (size_t grp = from; grp < to; grp++) { list.push_back(pre[grp]); list.push_back(recorded[2][size_t(i)]); list.push_back(post[grp]); }
+        for (size_t grp = from; grp < to; grp++) { list.push_back(pre[grp]); list.push_back(recorded[mode(MC)][size_t(i)]); list.push_back(post[grp]); }
         list.push_back(to_host);
         g.ResetFences(g.device, 1, &fence);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = uint32_t(list.size()); si.pCommandBuffers = list.data();
@@ -793,7 +863,7 @@ public:
     // Columns of the token(s) about to run, from position pos: rotary tables and token parameters (same float math
     // as SparseKeys::rotate).
     void position(size_t pos, size_t columns = 1) {
-        require((columns == 1 || columns == 2 || columns == MC) && pos + columns <= positions, "gpu layers: position beyond the GPU attention window");
+        require((columns == 1 || columns == 2 || columns == gpu_batch || columns == MC) && pos + columns <= positions, "gpu layers: position beyond the GPU attention window");
         cols_now = columns; pos_now = pos;
         position_into(TOK.data, reinterpret_cast<float*>(ROPE.data), pos, columns);
     }
@@ -838,13 +908,13 @@ public:
                 barrier(cmd);
                 if (routed_src) {   // a layer-major chunk's group: its routed sums, computed for the whole chunk
                     VkBufferCopy r{routed_off, 0, C * 2048 * 4};
-                    g.CmdCopyBuffer(cmd, routed_src->buffer, g.y.buffer, 1, &r);
+                    g.CmdCopyBuffer(cmd, routed_src->buffer, chunk_y().buffer, 1, &r);
                 } else if (detail) g.record(cmd, [&](int k) { g.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stamps, 3 + detail_max - 4 + uint32_t(k)); });
                 else g.record(cmd);
                 barrier(cmd);
                 uint32_t zero = 0;
                 g.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_combine.pipe);
-                g.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_combine.pl, 0, 1, &combine_set, 0, nullptr);
+                g.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_combine.pl, 0, 1, routed_src ? &chunk_combine : &combine_set, 0, nullptr);
                 g.CmdPushConstants(cmd, k_combine.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &zero);
                 g.CmdDispatch(cmd, 32, uint32_t(C), 1);
             }
@@ -906,14 +976,22 @@ public:
     // fetched once for them), then every token's weighted sum in rank order (moe_sum_group). x: the tokens' FFN
     // inputs; r: their routing; where[id]: the expert's cache chunk and byte offsets (only the ids r names). A group's
     // sums reach its combine through routed_from() before its next run().
-    void chunk_experts(std::span<const Vec* const> x, std::span<const Routing> r, const std::array<GpuExperts::Route, 256>& where) {
-        const size_t T = x.size(), blocks = 2048 / 64;
-        require(T > 0 && T <= prompt_chunk && r.size() == T, "gpu layers: chunk experts");
+    void chunk_experts(std::span<const Vec* const> x, std::span<const Routing> r, const std::array<GpuExperts::Route, 256>& where, PromptTimes* times) {
+        const size_t T = r.size(), blocks = 2048 / 64;
+        require(T > 0 && T <= prompt_chunk && (x.empty() || x.size() == T), "gpu layers: chunk experts");
         group_setup();
         auto* q8 = reinterpret_cast<int8_t*>(GX.data);
         auto* sc = reinterpret_cast<float*>(GXS.data);
         auto* sm = reinterpret_cast<int32_t*>(GXSUM.data);
         for (size_t t = 0; t < T; t++) {   // as GpuExperts::fill
+            if (x.empty()) {   // CX already holds every group's inputs, in token order
+                auto in = kept_input(t / MC, t % MC);
+                for (size_t b = 0; b < blocks; b++) {
+                    size_t i = t * blocks + b;
+                    sc[i] = packed::quantize_sum(std::span<const float, 64>(in.data() + 64 * b, 64), q8 + 64 * i, sm[i]);
+                }
+                continue;
+            }
             require(x[t]->size() == 2048, "gpu layers: expert input width");
             for (size_t b = 0; b < blocks; b++) {
                 auto a = packed::quantize(std::span<const float, 64>(x[t]->data() + 64 * b, 64));
@@ -930,6 +1008,7 @@ public:
         auto* co = reinterpret_cast<float*>(GC.data);
         for (size_t t = 0; t < T; t++)
             for (int k = 0; k < 8; k++) { uint32_t e = r[t].ids[k]; L[next[e]++] = uint32_t(t * 8 + k); co[t * 8 + k] = r[t].coeff[k]; }
+        if (times) times->enter(PromptTimes::expert_submit);
         g.ResetCommandBuffer(gcmd, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         g.BeginCommandBuffer(gcmd, &bi);
@@ -1072,6 +1151,14 @@ public:
         wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         submits++;
     }
+    void draft_stage(size_t c, const Vec& e, const Vec& previous, size_t pos) {
+        require(draft_group && c < gpu_batch && e.size() == 2048 && previous.size() == 8192 && pos < positions, "gpu layers: draft group");
+        auto& in = draft_inputs8[c];
+        std::memcpy(in.e.data, e.data(), in.e.size);
+        std::memcpy(in.previous.data, previous.data(), in.previous.size);
+        position_into(in.tok.data, reinterpret_cast<float*>(in.rope.data), pos, 1);
+        if (c + 1 == gpu_batch) submit_wait({observe_group_cmd});
+    }
     void draft_observe_token(std::span<const float> e, std::span<const float> previous, size_t pos) {
         draft_inputs(e, previous, pos);
         submit_wait({observe_cmd});
@@ -1178,6 +1265,7 @@ inline void Reference::gpu_verified(bool accepted) {layers->verified(accepted);}
 inline void Reference::draft_upload(const LayerState& st,size_t count) {layers->draft_upload(st,count);}
 inline Vec Reference::draft_predict(const Vec& e,const Vec& previous,size_t pos) {return layers->draft_predict(e,previous,pos);}
 inline void Reference::draft_download(LayerState& st,size_t count) {layers->draft_download(st,count);}
+inline void Reference::draft_stage(size_t c,const Vec& e,const Vec& previous,size_t pos) {layers->draft_stage(c,e,previous,pos);}
 inline void Reference::draft_observe(const Vec& e,const Vec& previous,size_t pos) {layers->draft_observe_token(e,previous,pos);}
 // One decode step (one token, or the last token + the draft for MTP verification) with every layer's non-expert work
 // on the GPU; routed experts through the GPU expert path, one submission per layer.
@@ -1260,9 +1348,11 @@ inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode
     }
     prefix.clear();
     if(hidden) {
+        phase(PromptTimes::hidden);
         hidden->clear();
         for(size_t c=0;c<C;c++) {auto s=layers->streams(c); hidden->emplace_back(s.begin(),s.end());}
     }
+    phase(PromptTimes::forward);
     if(mode==Scores::none) {stats.report(base,C); return {};}
     Batch logits;
     for(size_t c=(mode==Scores::last?C-1:0);c<C;c++) logits.push_back(layers->logits(c));
@@ -1271,23 +1361,26 @@ inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode
     stats.report(base,C);
     return logits;
 }
-// A prompt chunk layer by layer: every group of gpu_batch tokens goes through layer i before any goes through layer
+// A prompt chunk layer by layer: every group of gpu_chunk_batch tokens goes through layer i before any goes through layer
 // i+1, so each routed expert the chunk needs in a layer is read once for the whole chunk instead of once per group
 // (eight tokens touch about 56 of a layer's 256 experts, a chunk of hundreds nearly all of them). Between layers a
 // group waits in host memory (GpuLayers::keep). The per-layer state (keys, values, recurrent memory) still advances
 // group by group in prompt order, so the results are those of the group-by-group order. No scores.
 inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hidden) {
-    const size_t B=gpu_batch,G=tokens.size()/B,base=history.size();
+    const size_t B=gpu_chunk_batch,G=tokens.size()/B,base=history.size();
     require(G>0 && tokens.size()==G*B && base+tokens.size()<=gpu_positions,"gpu layers: a chunk of whole groups");
     require(cache && cache->gpu(),"--gpu-layers needs --gpu-experts");
+    phase(PromptTimes::chunk);
     if(!gpu_state) sync_states(true);
     Profile stats(profile);
     auto* gpu=cache->gpu();
     struct Group {Batch x; std::vector<GpuLayers::Routing> r;};
     std::vector<Group> groups(G);
+    phase(PromptTimes::positions);
     layers->chunk_begin(G,base);
     // Stop, a client that left and the heat limit are noticed between layers, not after the whole chunk. A chunk that
     // ends there puts every layer back to where it began, so what was read before it stays good.
+    phase(PromptTimes::chunk);
     struct Rollback {
         Reference& ref; size_t base; Vec ple; GpuLayers::Before state; size_t hidden_size; Batch* hidden; bool armed=true, between=false;
         ~Rollback() {
@@ -1302,22 +1395,35 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
             ref.mid_step=false;
         }
     } rollback{*this,base,ple_history,layers->state_before(),hidden?hidden->size():0,hidden};
+    static const bool grouped=!getenv("BUDDY_ROUTE_EXPERTS");
+    static const char* cpu=getenv("BUDDY_PROMPT_CPU");
+    static const bool reuse=grouped && cpu && View(cpu)=="1";
+    auto position=[&](size_t g) {
+        phase(PromptTimes::positions);
+        if(reuse) layers->chunk_position(g,base);
+        else layers->position(base+g*B,B);
+    };
     auto collect=[&](size_t g) {   // after a group's run: its routing and expert inputs, its columns kept
+        phase(PromptTimes::collect);
         auto& s=groups[g];
-        s.r.resize(B); s.x.resize(B);
+        s.r.resize(B); if(!reuse) s.x.resize(B);
         for(size_t c=0;c<B;c++) {
             s.r[c]=layers->routing(c);
             for(int k=0;k<8;k++) require(s.r[c].ids[k]<256,"gpu router id");
+            if(reuse) continue;
             auto xin=layers->expert_input(c);
             s.x[c].assign(xin.begin(),xin.end());
         }
+        phase(PromptTimes::keep);
         layers->keep(g);
     };
     auto collect_kept=[&](size_t g) {   // after run_layer: the same, from what the GPU kept
+        phase(PromptTimes::collect);
         auto& s=groups[g];
         for(size_t c=0;c<B;c++) {
             s.r[c]=layers->kept_routing(g,c);
             for(int k=0;k<8;k++) require(s.r[c].ids[k]<256,"gpu router id");
+            if(reuse) continue;
             auto xin=layers->kept_input(g,c);
             s.x[c].assign(xin.begin(),xin.end());
         }
@@ -1364,17 +1470,21 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
                          std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t_proj).count());
     });
     for(size_t g=0;g<G;g++) {   // layer 0's non-expert part
+        phase(PromptTimes::embed);
         for(size_t c=0;c<B;c++) {
             auto embed=row(model.at("token_embd.weight"),tokens[g*B+c]);
             require(embed.size()==2048,"embedding dimension");
             auto streams=layers->streams(c);
             for(int j=0;j<4;++j) std::copy(embed.begin(),embed.end(),streams.begin()+2048*j);
         }
-        layers->position(base+g*B,B);
+        position(g);
+        phase(PromptTimes::layer_submit);
         layers->run(0);
         collect(g);
     }
+    phase(PromptTimes::ple_wait);
     ple_job.get();
+    phase(PromptTimes::chunk);
     stats.mark(stats.embed);
     static const bool times=getenv("BUDDY_CHUNK_TIMES")!=nullptr;
     auto t0=std::chrono::steady_clock::now();
@@ -1382,6 +1492,7 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
     // only through the model at the end; history already holds them from layer 0 on)
     auto layer_done=[&](int i) {if(on_partial) on_partial(base+tokens.size()*size_t(i+1)/40);};
     for(int i=0;i<40;++i) {
+        phase(PromptTimes::chunk);
         rollback.between=true;
         if(check_request) check_request();
         poll_thermal();
@@ -1393,10 +1504,11 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
         at.fill(-1);
         for(auto& s:groups) for(auto& r:s.r) for(int k=0;k<8;k++)
             if(at[r.ids[k]]<0) {at[r.ids[k]]=int(active.size()); active.push_back(int(r.ids[k]));}
+        phase(PromptTimes::cache);
         auto acq=cache->acquire_start(i,active);
         cache->acquire_finish(acq);
+        phase(PromptTimes::expert_inputs);
         auto t_read=std::chrono::steady_clock::now();
-        static const bool grouped=!getenv("BUDDY_ROUTE_EXPERTS");   // =1: each group's routes on their own (as decode)
         if(grouped) {
             std::array<GpuExperts::Route,256> where{};
             for(size_t a=0;a<active.size();a++) {
@@ -1407,9 +1519,10 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
             }
             std::vector<const Vec*> xs;
             std::vector<GpuLayers::Routing> rs;
-            for(auto& s:groups) for(size_t c=0;c<B;c++) {xs.push_back(&s.x[c]); rs.push_back(s.r[c]);}
-            layers->chunk_experts(xs,rs,where);
+            for(auto& s:groups) for(size_t c=0;c<B;c++) {if(!reuse) xs.push_back(&s.x[c]); rs.push_back(s.r[c]);}
+            layers->chunk_experts(xs,rs,where,prompt_times);
         }
+        phase(PromptTimes::chunk);
         stats.mark(stats.routed);
         // the next layer's experts start reading once a quarter of the groups have named them (a chunk of hundreds of
         // tokens names nearly all of them by then); acquire_start(i+1) takes over the reads
@@ -1421,13 +1534,17 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
         };
         if(grouped && batched && !layers->timing() && i>0 && i<39) {
             const size_t q=std::max<size_t>(1,G/4);
+            phase(PromptTimes::layer_submit);
             layers->run_layer(i+1,0,q);
             for(size_t g=0;g<q;g++) {collect_kept(g); name_ahead(g);}
             if(q<G) {
+                phase(PromptTimes::cache);
                 cache->prefetch_ids(i+1,ahead,256);
+                phase(PromptTimes::layer_submit);
                 layers->run_layer(i+1,q,G);
                 for(size_t g=q;g<G;g++) collect_kept(g);
             }
+            phase(PromptTimes::cache);
             cache->release_all(acq.slots);
             stats.mark(stats.attention);
             if(times) {
@@ -1436,13 +1553,16 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
                              std::chrono::duration<double,std::milli>(t_read-t0).count());
                 t0=now;
             }
+            phase(PromptTimes::chunk);
             layer_done(i);
             continue;
         }
         for(size_t g=0;g<G;g++) {
             auto& s=groups[g];
+            phase(PromptTimes::restore);
             layers->put_back(g);
-            layers->position(base+g*B,B);
+            position(g);
+            phase(PromptTimes::expert_inputs);
             if(grouped) layers->routed_from(g);
             else {
                 std::vector<GpuExperts::Route> list;
@@ -1455,8 +1575,10 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
                     }
                 gpu->prepare(s.x,list);
             }
+            phase(PromptTimes::layer_submit);
             if(i==0) {
                 layers->run(-1,true);
+                phase(PromptTimes::ple_finish);
                 prefix="blk.1.";   // the per-layer embedding weights live under layer 1
                 for(size_t c=0;c<B;c++) {
                     auto streams=layers->streams(c);
@@ -1465,18 +1587,21 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
                     history.push_back(tokens[g*B+c]);
                     std::copy(h.begin(),h.end(),streams.begin());
                 }
+                phase(PromptTimes::layer_submit);
                 layers->run(1);
             } else if(i<39) layers->run(i+1,true);
             else {
                 layers->run(-1,true,false);
+                phase(PromptTimes::hidden);
                 if(hidden) for(size_t c=0;c<B;c++) {auto st=layers->streams(c); hidden->emplace_back(st.begin(),st.end());}
                 s=Group{};
                 continue;
             }
             collect(g);
             name_ahead(g);
-            if(!asked && g+1<G && g+1>=std::max<size_t>(1,G/4)) {cache->prefetch_ids(i+1,ahead,256); asked=true;}
+            if(!asked && g+1<G && g+1>=std::max<size_t>(1,G/4)) {phase(PromptTimes::cache); cache->prefetch_ids(i+1,ahead,256); asked=true;}
         }
+        phase(PromptTimes::cache);
         cache->release_all(acq.slots);
         stats.mark(stats.attention);
         if(times) {
@@ -1485,10 +1610,12 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
                          std::chrono::duration<double,std::milli>(t_read-t0).count());
             t0=now;
         }
+        phase(PromptTimes::chunk);
         layer_done(i);
     }
     rollback.armed=false;
     prefix.clear();
+    phase(PromptTimes::forward);
     stats.report(base,tokens.size());
 }
 }

@@ -2,10 +2,44 @@
 #pragma once
 #include <sys/resource.h>
 #include <chrono>
+#include <ostream>
 #include <cstdio>
 #include <cstring>
 
 namespace buddy {
+// Wall time on the request thread. Charge fence and reader waits separately.
+struct PromptTimes {
+    using Clock=std::chrono::steady_clock;
+    enum Phase {session,forward,chunk,embed,positions,keep,restore,collect,cache,expert_inputs,expert_submit,
+                layer_submit,ple_wait,ple_finish,hidden,draft_embedding,draft_observe,read_wait,count};
+    const double *gpu,*reads;
+    double last_gpu,last_read,seconds[count]={};
+    Clock::time_point last;
+    Phase phase=session;
+    PromptTimes(Clock::time_point start,const double* g,const double* r):
+        gpu(g),reads(r),last_gpu(g?*g:0),last_read(r?*r:0),last(start) {}
+    void enter(Phase next) {
+        auto now=Clock::now();
+        double dt=std::chrono::duration<double>(now-last).count();
+        if(gpu) {dt-=*gpu-last_gpu; last_gpu=*gpu;}
+        if(reads) {
+            double wait=*reads-last_read;
+            seconds[read_wait]+=wait; dt-=wait; last_read=*reads;
+        }
+        seconds[phase]+=dt;
+        phase=next; last=now;
+    }
+    void report(std::ostream& out) const {
+        static constexpr const char* names[]={"session","forward","chunk","embed","positions","keep","restore","collect",
+            "cache","expert_inputs","expert_submit","layer_submit","ple_wait","ple_finish","hidden","draft_embedding",
+            "draft_observe","read_wait"};
+        static_assert(sizeof(names)/sizeof(*names)==count);
+        out<<"cpu seconds";
+        for(int i=0;i<count;i++) out<<' '<<names[i]<<'='<<seconds[i];
+        out<<'\n';
+    }
+};
+
 // Per forward call, on the submitting thread. Wall times include waits.
 // Process CPU time and fault counts include all worker and reader threads.
 struct Profile {

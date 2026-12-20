@@ -210,8 +210,19 @@ struct SparseKeys {
 };
 #ifdef BUDDY_VULKAN
 class GpuLayers;
-// tokens of a prompt batch on the GPU path (GpuLayers::MC)
+// Ordinary batches still fit the eight-column expert path, including a chunk tail.
 inline constexpr size_t gpu_batch=8;
+inline const bool draft_group=[] {
+    const char* v=std::getenv("BUDDY_DRAFT_GROUP");
+    return v && View(v)=="8";
+}();
+// Only grouped experts can return more than eight routed sums at once.
+// The tiled kernels use the default K-quant reduction trees.
+inline const size_t gpu_chunk_batch=[] {
+    const char* v=std::getenv("BUDDY_PROMPT_TILE");
+    return v && View(v)=="32" && !getenv("BUDDY_ROUTE_EXPERTS") && !getenv("BUDDY_K_LANES")
+           ?size_t(32):gpu_batch;
+}();
 // Tokens of a prompt read in one step. With the GPU layers a step goes layer by layer (forward_chunk), and every
 // routed expert a layer needs is read once per step, so longer steps read less: a step of 64 tokens touches about
 // 86% of a layer's experts, one of 1024 all of them once for 16 times the tokens. A cut-off read keeps whole steps.
@@ -243,6 +254,8 @@ struct Reference : SequenceState {
     // A forward step that did not finish left some layers ahead of others: the state can't be continued (a cancelled
     // chunk puts its layers back first, and clears this).
     bool mid_step=false;
+    PromptTimes* prompt_times=nullptr;
+    void phase(PromptTimes::Phase next) {if(prompt_times) prompt_times->enter(next);}
     // Tokens of a prompt to give forward() at once.
     size_t prompt_step() const {
 #ifdef BUDDY_VULKAN
@@ -274,6 +287,7 @@ struct Reference : SequenceState {
     Vec draft_predict(const Vec& e,const Vec& previous,size_t pos);
     void draft_download(LayerState& st,size_t count);
     void draft_observe(const Vec& e,const Vec& previous,size_t pos);
+    void draft_stage(size_t c,const Vec& e,const Vec& previous,size_t pos);
 #endif
 #ifdef BUDDY_VULKAN
     std::unique_ptr<VulkanOutput> gpu;
@@ -722,12 +736,14 @@ struct Reference : SequenceState {
         struct Step {
             Reference& ref; int thrown=std::uncaught_exceptions();
             ~Step() {
+                ref.phase(PromptTimes::session);
                 if(std::uncaught_exceptions()==thrown) ref.mid_step=false;
 #ifdef BUDDY_VULKAN
                 else if(ref.mid_step && ref.layers && ref.cache) ref.cache->broken();   // (a GPU step that failed: see there)
 #endif
             }
         } step{*this};
+        phase(PromptTimes::forward);
         mid_step=true;
 #ifdef BUDDY_VULKAN
         if(layers) {
@@ -742,9 +758,11 @@ struct Reference : SequenceState {
                 // whole groups layer by layer (the last token, which may be scored, and what is left go below)
                 if(wide && mode!=Scores::all && count>2*gpu_batch && !getenv("BUDDY_COLUMN_PREFILL")) {
                     // (without scores every whole group goes in the chunk; with them the last token stays out)
-                    i=mode==Scores::none?count/gpu_batch*gpu_batch:(count-1)/gpu_batch*gpu_batch;
-                    forward_chunk(tokens.first(i),hidden?&all_hidden:nullptr);
-                    if(on_step) on_step();
+                    i=(count-(mode==Scores::none?0:1))/gpu_chunk_batch*gpu_chunk_batch;
+                    if(i) {
+                        forward_chunk(tokens.first(i),hidden?&all_hidden:nullptr);
+                        if(on_step) on_step();
+                    }
                 }
                 while(i<count) {
                     const size_t B=gpu_batch;

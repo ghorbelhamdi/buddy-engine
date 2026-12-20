@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 set -- -std=c++20 -O3 -Wall -Wextra -Wpedantic -pthread
 if [ "${VULKAN:-0}" = 1 ]; then set -- "$@" -DBUDDY_VULKAN; fi
 if [ "${DOTPROD:-0}" = 1 ]; then set -- "$@" -march=armv8.2-a+dotprod; fi
-for name in packed projections benchmark cache context mtp prefix thermal; do
+for name in packed projections benchmark cache context mtp prefix thermal sample_test; do
     "${CXX:-c++}" "$@" "tests/$name.cpp" -ldl -o "build/$name"
 done
 if [ "${DOTPROD:-0}" = 1 ]; then
@@ -19,6 +19,7 @@ fi
 build/packed
 build/context
 build/thermal
+build/sample_test
 python3 tests/format.py
 if [ "${SERVER:-0}" = 1 ]; then
     "${CXX:-c++}" "$@" -O1 tests/api.cpp build/http.o build/httplib.o -ldl -o build/api

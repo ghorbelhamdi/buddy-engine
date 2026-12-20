@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/thermal.hpp"
+#include "../src/status_file.hpp"
 #include <array>
 #include <cassert>
 #include <iostream>
@@ -7,6 +8,42 @@
 using namespace buddy;
 using namespace buddy::thermal;
 int main() {
+    {   // no limit: a hot skin and a high forecast change nothing; Android's severe status still pauses
+        live_skin_limit=0;
+        Policy off;
+        Reading hot;
+        hot.skin=60; hot.forecast=0.99f; hot.status=2;
+        auto a=off.update(hot,true);
+        assert(a.lanes==4 && !a.stop);
+        hot.status=3;
+        assert(off.update(hot,true).stop);
+        live_skin_limit=NAN;
+    }
+    {
+        live_skin_limit=55;
+        Policy warm;
+        Reading r;
+        r.skin=52;
+        assert(warm.update(r,false).lanes==1);
+        for(float t:{51.2f,50.7f,50.6f,50.7f,50.f,49.9f,49.9f,50.1f,49.8f,49.8f}) {
+            r.skin=t;
+            assert(warm.update(r,false).lanes==1);
+        }
+        assert(warm.update(r,false).lanes==2);
+        live_skin_limit=NAN;
+    }
+    {
+        using namespace std::chrono;
+        SpeedWindow short_rate,long_rate;
+        size_t count=0;
+        for(int i=0;i<=120;i++) {
+            if(i) count+=((i-1)/20)%2?2:1;
+            auto now=SpeedWindow::Clock::time_point{}+milliseconds(i*100);
+            double a=short_rate.rate(now,count,seconds(2)),b=long_rate.rate(now,count,seconds(8));
+            if(i>=80) assert(std::abs(b-15)<1e-5);
+            if(i==100 || i==120) assert(std::abs(a-(i==100?10:20))<1e-5);
+        }
+    }
     HvxPolicy hvx;
     Reading sample;
     hvx.update(sample,{2,false}); assert(!hvx.allowed);

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "gguf.hpp"
+#include "sample.hpp"
 
 namespace buddy {
 // Text chat interface. Tools and non-string argument values arrive serialized
 // in insertion order, with the same JSON spacing as the model template.
 struct Call {
+    bool operator==(const Call&) const = default;
     std::string id, name;
     std::vector<std::pair<std::string,std::string>> args;
 };
 struct Message {
+    bool operator==(const Message&) const = default;
     std::string role, content, reasoning, reply_to;
     std::vector<Call> calls;
 };
@@ -18,13 +21,16 @@ struct Chat {
     std::vector<std::string> names;   // the tools' names, one a schema (for the prompt log; "" when not known)
     std::vector<Message> messages;
     std::string effort="high";
+    Sampling sampling;   // how the answer's tokens are chosen (see api::Request)
 
     static std::string trim(View s) {
         auto i=s.find_first_not_of(" \t\r\n");
         if(i==View::npos) return {};
         return std::string(s.substr(i,s.find_last_not_of(" \t\r\n")-i+1));
     }
-    std::string render(const Shard& shard,bool prefix_only=false) const {
+    // Byte offset just before a particular assistant message's end token.
+    struct AssistantEnd {size_t index,offset=0;};
+    std::string render(const Shard& shard,bool prefix_only=false,AssistantEnd* end=nullptr) const {
         require(effort=="off" || effort=="low" || effort=="high" || effort=="xhigh","bad effort");
         std::string out="<|im_start|>system\nReasoning effort is set to "+effort+".";
         if(!schemas.empty()) {
@@ -76,6 +82,7 @@ struct Chat {
                         out+="<parameter="+key+">\n"+value+"\n</parameter>\n";
                     out+="</function>\n</tool_call>";
                 }
+                if(end && i==end->index+1) end->offset=out.size();
             } else out+=m.content;
             out+="<|im_end|>\n";
         }

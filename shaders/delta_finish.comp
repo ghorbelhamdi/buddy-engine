@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// One workgroup per head and token. Finish the block's output projection inputs.
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Zb { float Z[]; };
+layout(binding=1,std430) readonly buffer Pb { float PRM[]; };
+layout(binding=2,std430) buffer Yb { float Y[]; };
+layout(binding=3,std430) writeonly buffer QOb { uint QO[]; };
+layout(binding=4,std430) writeonly buffer QSOb { float QSO[]; };
+layout(binding=5,std430) writeonly buffer QSUMOb { int QSUMO[]; };
+#define QN 128u
+#include "quant_wg.glsl"
+layout(push_constant) uniform PC { uint col; } pc;
+shared float red[128];
+void main() {
+    uint h = gl_WorkGroupID.x, col = pc.col + gl_WorkGroupID.y, j = gl_LocalInvocationID.x;
+    uint i = col * 4096u + 128u * h + j;
+    float y = Y[i];
+    red[j] = y * y;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) { if (j < s) red[j] += red[j + s]; barrier(); }
+    y = y * (1.0 / sqrt(red[0] / 128.0 + 1e-6)) * PRM[64u + j];
+    float yo = y * (1.0 / (1.0 + exp(-Z[col * 12288u + 8192u + 128u * h + j])));
+    Y[i] = yo;
+    quant_wg(yo, j, col * 128u + 4u * h);
+}

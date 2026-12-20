@@ -45,7 +45,18 @@ inline void refresh_skin_limit() {
         std::fclose(f);
     }
 }
+// A limit of 0 (the app's "off", or BUDDY_SKIN_LIMIT=0): the skin temperature and Android's forecast change nothing.
+// Android's own severe status still pauses the engine.
+inline bool heat_unlimited() {
+    static const bool start=[] {
+        const char* v=std::getenv("BUDDY_SKIN_LIMIT");
+        return v && *v && std::strtof(v,nullptr)==0;
+    }();
+    float live=live_skin_limit.load(std::memory_order_relaxed);
+    return std::isfinite(live) ? live==0 : start;
+}
 inline float skin_limit() {
+    if(heat_unlimited()) return 1e9f;
     static const float start=[] {
         const char* v=std::getenv("BUDDY_SKIN_LIMIT");
         float x=v && *v ? std::strtof(v,nullptr) : 53.f;
@@ -71,6 +82,7 @@ struct Policy {
             return current;
         }
         size_t requested=4;
+        if(heat_unlimited()) {current={4,false,false};cool=0;return current;}
         if(!known || r.status>=2 || (forecast && r.forecast>=0.80f) || r.skin>=limit-6)
             requested=2;
         if((forecast && r.forecast>=0.95f) || r.skin>=limit-3) requested=1;
@@ -194,6 +206,7 @@ class Scheduler {
     Clock::time_point next{};
     size_t previous_limit=worker_limit;
     bool gpu_ready=false,trace=false;
+    float skin=NAN;
 public:
     Scheduler(bool hardware_gpu,bool verbose):gpu_ready(hardware_gpu),trace(verbose) {}
     ~Scheduler() {worker_limit=previous_limit;}
@@ -211,6 +224,7 @@ public:
             if(check) check();   // (the request's own check: its client left, or a chat asks a warm-up for the model)
             refresh_skin_limit();
             auto r=source.read();
+            skin=r.skin;
             // (still cooling: the two minutes count from the last drop, e.g. after the limit was set lower)
             if(std::isfinite(r.skin) && r.skin<coolest-0.3f) {coolest=r.skin; start=Clock::now();}
             bool status_ok=r.status<3, skin_ok=!std::isfinite(r.skin) || r.skin<skin_limit()-3;
@@ -235,6 +249,7 @@ public:
         next=now+std::chrono::seconds(1);
         auto before=policy.current;
         auto r=source.read();
+        skin=r.skin;
         auto p=policy.update(r,gpu_ready);
         bool was_allowed=hvx.allowed;
         hvx.update(r,p);
@@ -245,6 +260,7 @@ public:
         if(p.stop) cool_down(check);
     }
     bool allow_hvx() const {return hvx.allowed;}
+    float skin_c() const {return skin;}
     bool use_gpu() const {return policy.current.gpu;}
 };
 }

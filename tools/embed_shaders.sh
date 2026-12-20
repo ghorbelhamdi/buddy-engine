@@ -29,3 +29,18 @@ for s in moe_gate_up_group moe_down_group moe_sum_group; do
 done
 # a prompt batch's attention with four query heads that share keys a workgroup
 glslangValidator -V --target-env vulkan1.3 --vn spv_attn_split_heads shaders/attn_split_heads.comp -o src/spv_attn_split_heads.inc >/dev/null
+glslangValidator -V --target-env vulkan1.3 -DPROMPT --vn spv_attn_prompt shaders/attn_split_heads.comp -o src/spv_attn_prompt.inc >/dev/null
+# Dense prompt projections, 32 columns
+for bits in 4 5 8; do
+    glslangValidator -V --target-env vulkan1.3 -DBITS=$bits --vn spv_prompt_q$bits shaders/prompt_tile.comp -o src/spv_prompt_q$bits.inc >/dev/null
+done
+glslangValidator -V --target-env vulkan1.3 -DBITS=5 -DQ5_PAIRS --vn spv_prompt_q5_pairs shaders/prompt_tile.comp -o src/spv_prompt_q5_pairs.inc >/dev/null
+glslangValidator -V --target-env vulkan1.3 -DBITS=5 -DQ5_PAIRS -DSHORT_ROW --vn spv_prompt_q5_short shaders/prompt_tile.comp -o src/spv_prompt_q5_short.inc >/dev/null
+glslangValidator -V --target-env vulkan1.3 -DNC=8 -DPROMPT --vn spv_prompt_f32 shaders/f32_matvec.comp -o src/spv_prompt_f32.inc >/dev/null
+# Eight consecutive prompt steps with state held across the block
+for s in delta_conv8 delta_rec8 delta_finish; do
+    glslangValidator -V --target-env vulkan1.3 --vn "spv_$s" "shaders/$s.comp" -o "src/spv_$s.inc" >/dev/null
+done
+for s in attn_prompt prompt_q5_pairs prompt_q5_short prompt_q4 prompt_q5 prompt_q8 prompt_f32 delta_conv8 delta_rec8 delta_finish; do
+    sed -i '1i// SPDX-License-Identifier: Apache-2.0' "src/spv_$s.inc"
+done

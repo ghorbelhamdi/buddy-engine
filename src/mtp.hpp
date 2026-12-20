@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "forward.hpp"
+#include "sample.hpp"
 #include <functional>
 #include <chrono>
 
@@ -46,8 +47,13 @@ struct DraftHead {
     }
     // A previous position only contributes keys and values. Skip its query,
     // expert computations and the full-vocabulary projection.
-    void observe(uint32_t token,const Vec& previous) {
-        if(gpu_observe) {gpu_observe(embedding(token),previous,position); ++position; return;}
+    void observe(uint32_t token,const Vec& previous,PromptTimes* times=nullptr) {
+        if(gpu_observe) {
+            if(times) times->enter(PromptTimes::draft_embedding);
+            auto e=embedding(token);
+            if(times) times->enter(PromptTimes::draft_observe);
+            gpu_observe(e,previous,position); ++position; return;
+        }
         auto att=layer.mix(streams(token,previous),"hc_attn");
         auto key=layer.linear("attn_k",att.x);
         auto value=layer.linear("attn_v",att.x);
@@ -109,21 +115,43 @@ struct Speculator {
             Batch hidden;
             auto mode=score_last && tokens.empty()?Reference::Scores::last:Reference::Scores::none;
             auto scores=target.forward(part,mode,&hidden);
-            for(size_t i=0;i<part.size();i++) {
+            target.phase(PromptTimes::draft_observe);
+            size_t i=0;
+#ifdef BUDDY_VULKAN
+            if(draft_group && draft.gpu_observe && part.size()>=gpu_batch) {
+                target.phase(PromptTimes::draft_embedding);
+                auto w=row(draft.layer.weight("nextn.enorm"));
+                const auto& table=draft.layer.model.at("token_embd.weight");
+                for(;i+gpu_batch<=part.size();i+=gpu_batch) {
+                    for(size_t c=0;c<gpu_batch;c++) {
+                        target.phase(PromptTimes::draft_embedding);
+                        auto e=row(table,part[i+c]);
+                        norm(e,w);
+                        target.phase(PromptTimes::draft_observe);
+                        target.draft_stage(c,e,i+c?hidden[i+c-1]:previous,draft.position+c);
+                    }
+                    draft.position+=gpu_batch;
+                }
+            }
+#endif
+            for(;i<part.size();i++) {
                 // (on the GPU the chunk itself polls between layers: stopping here would leave the draft behind)
                 if(!draft.gpu_predict) target.poll_thermal();
-                draft.observe(part[i],i?hidden[i-1]:previous);
+                draft.observe(part[i],i?hidden[i-1]:previous,target.prompt_times);
             }
+            target.phase(PromptTimes::session);
             previous=std::move(hidden.back());
             if(tokens.empty()) return score_last?std::move(scores[0]):Vec{};
         }
     }
-    uint32_t start(std::span<const uint32_t> tokens) {
-        return greedy(prefill(tokens,true));
+    uint32_t start(std::span<const uint32_t> tokens,Sampler& sampler) {
+        auto scores=prefill(tokens,true);
+        return sampler.pick(scores);
     }
     // 'last' is already emitted, but not yet part of the target KV. Only
-    // target choices are returned. The draft can never supply an unchecked ID.
-    std::vector<uint32_t> next(uint32_t last) {
+    // target choices are returned. The draft can never supply an unchecked ID: the target draws its own token (sampler)
+    // and the draft's guess only says whether the target's scores for the token after it are the ones to draw from.
+    std::vector<uint32_t> next(uint32_t last,Sampler& sampler) {
         require(target.history.size()==draft.position,"draft position mismatch");
         target.poll_thermal();
         gpu_draft();
@@ -136,7 +164,7 @@ struct Speculator {
         auto t2=std::chrono::steady_clock::now();
         draft_seconds+=std::chrono::duration<double>(t1-t0).count();
         verify_seconds+=std::chrono::duration<double>(t2-t1).count();
-        auto actual=greedy(scores[0]);
+        auto actual=sampler.pick(scores[0]);
         bool match=guess==actual;
         verify.finish(target,match);
         ++proposed;
@@ -149,7 +177,7 @@ struct Speculator {
         draft.observe(actual,hidden[0]);
         draft_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t3).count();
         previous=std::move(hidden[1]);
-        return {actual,greedy(scores[1])};
+        return {actual,sampler.pick(scores[1])};
     }
 };
 }

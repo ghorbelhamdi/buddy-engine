@@ -3,6 +3,7 @@
 #include <fstream>
 #include <ctime>
 #include "service.hpp"
+#include "continuation.hpp"
 #include "system_cache.hpp"
 #include "status_file.hpp"
 #include "tokenizer.hpp"
@@ -11,6 +12,126 @@
 namespace buddy::service {
 // One active conversation and one detached checkpoint before the first
 // non-system message. HTTP requests never share a mutable forward pass.
+// BUDDY_TIMINGS_LOG: after a request's prompt is read, one block appended to that file: the tokens, the time and,
+// with the GPU layers, where the GPU's time went (its counters before and after), the expert cache and the NPU.
+struct Timing {
+    Reference& ref;
+    const char* path=std::getenv("BUDDY_TIMINGS_LOG");
+#ifdef BUDDY_VULKAN
+    struct Gpu {uint64_t submits=0; double wait=0,experts=0,phase[4]={},busy_experts=0,busy_layers=0,record=0,submit=0;};
+    Gpu snap() const {
+        Gpu g;
+        if(auto* l=ref.layers) {
+            g.submits=l->submits; g.wait=l->wait_seconds; g.experts=l->chunk_expert_seconds;
+            for(int i=0;i<4;i++) g.phase[i]=l->chunk_phase[i];
+            g.busy_experts=l->gpu_expert_seconds; g.busy_layers=l->gpu_layer_seconds;
+            g.record=l->record_seconds; g.submit=l->submit_seconds;
+        }
+        return g;
+    }
+    Gpu before=path && *path?snap():Gpu{};
+    std::map<std::string,std::pair<double,size_t>> kernels_before=path && *path && ref.layers?ref.layers->kernels():decltype(kernels_before){};
+#endif
+    size_t reused=0;   // tokens the request didn't read (kept or restored)
+    std::optional<PromptTimes> cpu;
+    Timing(Reference& r,PromptTimes::Clock::time_point start):ref(r) {
+        if(!path || !*path) return;
+        const double* gpu=nullptr;
+#ifdef BUDDY_VULKAN
+        if(ref.layers) gpu=&ref.layers->wait_seconds;
+#endif
+        ref.prompt_times=&cpu.emplace(start,gpu,ref.cache?&ref.cache->wait_seconds:nullptr);
+    }
+    ~Timing() {ref.prompt_times=nullptr;}
+
+    struct Counters {
+        size_t proposed=0,accepted=0;
+        uint64_t hits=0,misses=0;
+        double readers=0,gpu_wait=0,draft=0,verify=0;
+    };
+    Counters counters(const Speculator* spec) const {
+        Counters c;
+        if(spec) {
+            c.proposed=spec->proposed; c.accepted=spec->accepted;
+            c.draft=spec->draft_seconds; c.verify=spec->verify_seconds;
+        }
+        if(ref.cache) {
+            c.hits=ref.cache->hits; c.misses=ref.cache->misses;
+            c.readers=ref.cache->wait_seconds;
+        }
+#ifdef BUDDY_VULKAN
+        if(ref.layers) c.gpu_wait=ref.layers->wait_seconds;
+#endif
+        return c;
+    }
+    Counters previous;
+    size_t written=0,lanes=0,changes=0;
+    double elapsed=0;
+    size_t current_lanes() const {return std::min(worker_limit,worker_config().lanes);}
+    void begin_writing(const Speculator* spec) {
+        previous=counters(spec);
+        lanes=current_lanes();
+    }
+    // Deltas since the previous line. The first token was scored during prompt reading.
+    void writing(const Speculator* spec,size_t produced,double seconds,bool final=false) {
+        auto n=current_lanes();
+        if(n!=lanes) {lanes=n; ++changes;}
+        if(!final && seconds-elapsed<3) return;
+        auto c=counters(spec);
+        bool gpu=false;
+#ifdef BUDDY_VULKAN
+        gpu=ref.layers || (ref.gpu && (!ref.scheduler || ref.scheduler->use_gpu()));
+#endif
+        std::ofstream out(path,std::ios::app);
+        out<<"writing tokens="<<produced-written<<" seconds="<<seconds-elapsed
+           <<" total_tokens="<<produced<<" total_seconds="<<seconds
+           <<" proposed="<<c.proposed-previous.proposed<<" accepted="<<c.accepted-previous.accepted
+           <<" lanes="<<lanes<<" lane_changes="<<changes<<" gpu_output="<<int(gpu)
+           <<" skin_c="<<(ref.scheduler?ref.scheduler->skin_c():NAN)
+           <<" hits="<<c.hits-previous.hits<<" misses="<<c.misses-previous.misses
+           <<" reader_wait="<<c.readers-previous.readers<<" gpu_wait="<<c.gpu_wait-previous.gpu_wait
+           <<" draft_s="<<c.draft-previous.draft<<" verify_s="<<c.verify-previous.verify<<" final="<<int(final)<<'\n';
+        previous=c; changes=0; written=produced; elapsed=seconds;
+    }
+    void prompt(size_t total,const ReuseCheck& reuse,std::chrono::steady_clock::time_point start) {
+        if(!path || !*path) return;
+        ref.prompt_times=nullptr;
+        cpu->enter(PromptTimes::session);
+        std::ofstream out(path,std::ios::app);
+        if(!out) return;
+        double s=std::chrono::duration<double>(cpu->last-start).count();
+        size_t read=total-reused;
+        out<<"== prompt "<<total<<" tokens, "<<reused<<" kept, "<<read<<" read in "<<s<<" s ("<<(read/std::max(s,1e-6))<<" tok/s)\n";
+#ifdef BUDDY_VULKAN
+        if(ref.layers) {
+            Gpu a=snap(),&b=before;
+            out<<"gpu: "<<a.submits-b.submits<<" submissions, wait "<<a.wait-b.wait<<" s; chunk experts "<<a.experts-b.experts
+               <<" s (gate/up "<<a.phase[0]-b.phase[0]<<" quant "<<a.phase[1]-b.phase[1]<<" down "<<a.phase[2]-b.phase[2]
+               <<" sum "<<a.phase[3]-b.phase[3]<<"); GPU busy experts "<<a.busy_experts-b.busy_experts<<" s layers "
+               <<a.busy_layers-b.busy_layers<<" s; recording "<<a.record-b.record<<" s; vkQueueSubmit "<<a.submit-b.submit<<" s\n";
+            // BUDDY_GPU_STAMPS=2: each kernel's GPU time in this request, the longest first
+            std::vector<std::tuple<double,size_t,std::string>> rows;
+            for(auto& [name,v]:ref.layers->kernels()) {
+                auto was=kernels_before.find(name);
+                double t=v.first-(was==kernels_before.end()?0:was->second.first);
+                size_t n=v.second-(was==kernels_before.end()?0:was->second.second);
+                if(n) rows.push_back({t,n,name});
+            }
+            std::sort(rows.begin(),rows.end(),[](auto& x,auto& y){return std::get<0>(x)>std::get<0>(y);});
+            for(auto& [t,n,name]:rows)
+                out<<"kernel "<<name<<" "<<t<<" s, "<<n<<" runs, "<<1e6*t/double(n)<<" us each\n";
+        }
+#endif
+        if(reuse.history)
+            out<<"reuse warm="<<int(reuse.warm)<<" synced="<<int(reuse.synced)<<" history="<<reuse.history
+               <<" canonical="<<reuse.canonical<<" common="<<reuse.common
+               <<" same_bytes="<<int(reuse.same_bytes)<<" turn="<<reuse.turn<<" extended="<<int(reuse.extended)<<'\n';
+        cpu->report(out);
+        if(ref.cache) ref.cache->report(out);
+        out.flush();
+    }
+};
+
 class Session {
     using Clock=std::chrono::steady_clock;
     using Tokens=std::span<const uint32_t>;
@@ -24,8 +145,14 @@ class Session {
     StatusFile status;   // BUDDY_STATUS_FILE: live progress for the app
     std::unique_ptr<Speculator> spec;
     std::unique_ptr<prefix::Snapshot> base;
+    std::optional<ToolTurn> turn;
+    const bool keep_tools=[] {
+        const char* v=std::getenv("BUDDY_KEEP_TOOLS");
+        return v && View(v)=="1";
+    }();
     void reset() {
         warm=false;
+        turn.reset();
         spec.reset();
         static_cast<SequenceState&>(ref)=SequenceState{};
         ref.state_replaced();
@@ -44,7 +171,9 @@ class Session {
         }
         base=std::move(snapshot);
     }
-    bool generate(Tokens ids,size_t boundary,size_t limit,bool persist,const Emit& emit,const Check& check) {
+    bool generate(Tokens ids,size_t boundary,size_t limit,bool persist,const Sampling& sampling,const ReuseCheck& reuse,const Emit& emit,
+                  const Check& check) {
+        Sampler sampler(sampling);
         struct Scope {
             Reference& ref;
             bool old=gguf_dot::enabled;
@@ -68,9 +197,11 @@ class Session {
         check();
         if(adaptive) ref.enable_thermal();
         auto start=Clock::now();
+        Timing timing(ref,start);   // BUDDY_TIMINGS_LOG: where this request's prompt reading went
         auto prefix_ids=ids.first(boundary);
         bool continuing=warm && ref.history.size()>=boundary && ref.history.size()<ids.size()
             && std::ranges::equal(ref.history,ids.first(ref.history.size()));
+        turn.reset();
         warm=false; // Never keep partially modified state after failure or cancellation.
         // A request cut off while its prompt was being read (the client's time limit, a Stop): what was read up to the
         // last whole step is kept, and a prompt that starts with it goes on from there. A 9K-token prompt on a warm
@@ -122,6 +253,7 @@ class Session {
             if(base) {prefix::Snapshot(*base).install(ref,spec.get()); ref.state_replaced();}
         }
         const size_t reused=ref.history.size();
+        timing.reused=reused;
         std::fprintf(stderr,"reused_tokens=%zu source=%s\n",reused,continuing?"conversation":resuming?"resumed":restored?"disk":reused?"system":"none");
         status.request(reused,ids.size());
         if(restored) std::fprintf(stderr,"system_cache restored_tokens=%zu of %zu\n",reused,boundary);
@@ -175,23 +307,30 @@ class Session {
         size_t remaining=ids.size()-ref.history.size();
         if(remaining>1) prime_to(ids.size()-1);   // (whole steps; the last token is scored below)
         auto score=[&](Tokens suffix) {
-            return spec?spec->start(suffix):greedy(ref.prefill(suffix));
+            return spec?spec->start(suffix,sampler):sampler.pick(ref.prefill(suffix));
         };
         check();
         resumable=0;   // (from here the state moves token by token, with the draft's)
         uint32_t last=score(ids.subspan(ref.history.size()));
+        timing.prompt(ids.size(),reuse,start);
         progress();
         const auto writing=Clock::now();
         ref.on_step=nullptr; ref.on_partial=nullptr;
         status.begin();
         size_t produced=0;
+        if(timing.cpu) timing.begin_writing(spec.get());
+        auto finish=[&](bool end) {
+            if(timing.cpu) timing.writing(spec.get(),produced,std::chrono::duration<double>(Clock::now()-writing).count(),true);
+            warm=true;
+            return end;
+        };
         std::vector<uint32_t> next{last};
         for(;;) {
             for(uint32_t token:next) {
                 check();
-                if(token==eos) {warm=true;return true;}
+                if(token==eos) return finish(true);
                 ++produced;
-                if(!emit(tokenizer.piece(token)) || produced==limit) {warm=true;return false;}
+                if(!emit(tokenizer.piece(token)) || produced==limit) return finish(false);
                 last=token;
             }
             // the writing speed for Buddy's status line: tokens after the first (which ended the prompt read)
@@ -199,7 +338,8 @@ class Session {
             if(produced>1) std::fprintf(stderr,"decode, n_tokens = %zu, t = %.2f s / %.2f tokens per second\n",
                                         produced,t,(produced-1)/std::max(t,1e-6));
             status.writing(produced);
-            if(spec && limit-produced>=2) next=spec->next(last);
+            if(timing.cpu) timing.writing(spec.get(),produced,t);
+            if(spec && limit-produced>=2) next=spec->next(last,sampler);
             else next={score({&last,1})};
         }
     }
@@ -323,9 +463,29 @@ public:
     void attach_gpu_layers(GpuLayers* layers) {ref.layers=layers;}   // --gpu-layers
 #endif
     Plan prepare(const Chat& chat,size_t limit) {
-        auto ids=tokenizer.encode(chat.render(ref.model.main),true);
-        if(!limit || ids.empty() || ids.size()+limit-1>Reference::context)
+        const char* log=std::getenv("BUDDY_TIMINGS_LOG");
+        const bool trace=log && *log;
+        Chat::AssistantEnd end{turn?turn->request.messages.size():0};
+        auto text=chat.render(ref.model.main,false,turn?&end:nullptr);
+        auto ids=tokenizer.encode(text,true);
+        ReuseCheck reuse;
+        if(trace || keep_tools) {
+            reuse.warm=warm;
+            reuse.synced=!ref.mid_step && (!spec || spec->draft.position==ref.history.size());
+            if(trace) reuse.inspect(tokenizer,ref.history,ids,text);
+        }
+        if(!limit || ids.empty() || limit>Reference::context+1)
             throw BadRequest("Prompt and completion exceed model context");
+        const size_t room=Reference::context+1-limit;
+        if(warm && turn) {
+            if(trace) {
+                auto mismatch=turn->compare(chat);
+                reuse.turn=mismatch?mismatch:"match";
+            }
+            if(keep_tools && end.offset && reuse.synced)
+                reuse.extended=turn->extend(chat,tokenizer,ref.history,eos,View(text).substr(end.offset),room,ids);
+        }
+        if(ids.size()>room) throw BadRequest("Prompt and completion exceed model context");
         auto system=tokenizer.encode(chat.render(ref.model.main,true),true);
         size_t n=system.size();
         if(n>=ids.size() || !std::ranges::equal(system,std::span(ids).first(n))) n=0;
@@ -336,9 +496,14 @@ public:
         bool persist=disk.enabled() && n && first!=chat.messages.begin() &&
                      first!=chat.messages.end() && first->role=="user";
         layout(chat,ids.size(),n);
-        return {ids.size(),limit,[this,ids=std::move(ids),n,limit,persist](const Emit& emit,const Check& check) {
-            return generate(ids,n,limit,persist,emit,check);
+        Plan plan{ids.size(),limit,[this,ids=std::move(ids),n,limit,persist,reuse,sampling=chat.sampling]
+                  (const Emit& emit,const Check& check) {
+            return generate(ids,n,limit,persist,sampling,reuse,emit,check);
         }};
+        if(keep_tools || trace) plan.remember=[this](const Chat& request,Message answer) {
+            if(warm) turn.emplace(request,std::move(answer));
+        };
+        return plan;
     }
 };
 }

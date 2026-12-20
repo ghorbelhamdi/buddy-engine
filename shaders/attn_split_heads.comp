@@ -10,7 +10,11 @@
 #define HPW 4u   // measured on a 3778-token prompt, attention GPU time: 4 heads 52.9 s, 2: 62.8, 8: 63.9, 1 (attn_split): 83.9
 #endif
 layout(local_size_x=256) in;
+#ifdef PROMPT
+layout(set=0,binding=0,std430) readonly buffer QGb { vec4 QG[]; };
+#else
 layout(set=0,binding=0,std430) readonly buffer QGb { float QG[]; };
+#endif
 layout(set=0,binding=1,std430) readonly buffer KCb { float KC[]; };
 layout(set=0,binding=1,std430) readonly buffer KC4b { vec4 KC4[]; };   // the same keys, 16 bytes a load
 layout(set=0,binding=2,std430) readonly buffer VCb { float VC[]; };
@@ -19,7 +23,12 @@ layout(set=0,binding=4,std430) writeonly buffer PRb { float PART[]; };  // [16][
 layout(set=0,binding=5,std430) readonly buffer TOKb { uint TOK[]; };   // per column {pos, n, sel, chunks} (host-written)
 layout(push_constant) uniform PC { uint col0; } pcb;
 #define PCOL (pcb.col0 + gl_WorkGroupID.z)
+// Four heads of 64 vectors fill the workgroup. Keep the two half-key sums unchanged.
+#ifdef PROMPT
+shared vec4 q[HPW][64];
+#else
 shared float q[HPW][256];
+#endif
 shared float s[HPW][128];
 shared uint rows[128];
 shared float red[256];
@@ -30,7 +39,11 @@ void main() {
     uint n = TOK[PCOL * 4u + 1u], sel = TOK[PCOL * 4u + 2u], chunks = TOK[PCOL * 4u + 3u], qo = PCOL * 8192u;
     if (c >= chunks) return;
     uint first = c * 128u, count = min(128u, n - first);
+#ifdef PROMPT
+    q[lane / 64u][lane % 64u] = QG[qo / 4u + (h0 + lane / 64u) * 128u + lane % 64u];
+#else
     [[unroll]] for (uint i = 0u; i < HPW; i++) q[i][lane] = QG[qo + (h0 + i) * 512u + lane];
+#endif
     if (lane < count) rows[lane] = (sel != 0u ? SEL[PCOL * 2056u + first + lane] : first + lane) * 512u + base;
     barrier();
     {   // lane 2j + hf: key j's dims 128 hf .. 128 hf + 127 for every head, 16 bytes a load
@@ -41,8 +54,13 @@ void main() {
             uint kb = (rows[j] + 128u * hf) / 4u;
             for (uint d4 = 0u; d4 < 32u; d4++) {
                 vec4 k = KC4[kb + d4];
+#ifdef PROMPT
+                uint d = 32u * hf + d4;
+                [[unroll]] for (uint i = 0u; i < HPW; i++) a[i] += dot(q[i][d], k);
+#else
                 uint d = 128u * hf + 4u * d4;
                 [[unroll]] for (uint i = 0u; i < HPW; i++) a[i] += dot(vec4(q[i][d], q[i][d + 1u], q[i][d + 2u], q[i][d + 3u]), k);
+#endif
             }
         }
         [[unroll]] for (uint i = 0u; i < HPW; i++) sp[hf][i][j] = a[i];

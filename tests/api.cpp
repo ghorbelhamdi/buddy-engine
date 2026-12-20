@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/api.hpp"
+#include "turn.hpp"
 #include <iostream>
 #include <thread>
 
@@ -7,6 +8,7 @@ using namespace buddy;
 using namespace buddy::service;
 
 int main(int argc,char** argv) try {
+    if(argc==2) {check_turn(argv[1]); return 0;}
     if(argc==3) {
         Model model(argv[1],argv[2]);
         std::string body;

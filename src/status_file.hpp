@@ -8,7 +8,7 @@
 // each followed by "<reused> <prompt> <limit C>": the prompt's tokens restored from a saved state, the prompt's size
 // (0 0 outside a request) and the skin temperature the engine pauses at. BUDDY_SKIN_LIMIT_FILE: a file holding that
 // limit, read again every second (the app's slider), so it applies while the engine runs.
-// Written after every step and once a second (temperature, cooling pauses). The speed is measured over the last ~2 s (writing) or ~10 s (reading).
+// Written after every step and once a second (temperature, cooling pauses). The speed is measured over the last ~2 s (writing, optionally 8 s) or ~10 s (reading).
 // No prompt text, ever.
 #include "thermal.hpp"
 #include <atomic>
@@ -24,12 +24,25 @@
 #include <unistd.h>
 
 namespace buddy {
+struct SpeedWindow {
+    using Clock = std::chrono::steady_clock;
+    std::deque<std::pair<Clock::time_point, size_t>> samples;
+    double last = 0;
+    double rate(Clock::time_point now, size_t count, std::chrono::seconds span) {
+        samples.emplace_back(now, count);
+        while (samples.size() > 2 && now - samples[1].first >= span) samples.pop_front();
+        double dt = std::chrono::duration<double>(now - samples.front().first).count();
+        if (samples.size() >= 2 && dt > 0.05) last = double(count - samples.front().second) / dt;
+        return last;
+    }
+};
+
 class StatusFile {
     int fd = -1;
     using Clock = std::chrono::steady_clock;
     Clock::time_point since;
-    std::deque<std::pair<Clock::time_point, size_t>> window;
-    double last_rate = 0;
+    SpeedWindow window;
+    std::chrono::seconds writing_span{2};
     std::atomic<bool> paused{false};   // a cooling pause since the last speed sample: the window starts over after it
     std::mutex lock;
     std::condition_variable wake;
@@ -43,23 +56,17 @@ class StatusFile {
         if (fd < 0) return;
         char line[128];
         int n = std::snprintf(line, sizeof line, "%s %.1f %d %zu %zu %.0f", base.c_str(), skin, int(thermal::cooling.load()),
-                              reused, prompt, thermal::skin_limit());
+                              reused, prompt, thermal::heat_unlimited() ? 0.f : thermal::skin_limit());
         if (n < 0) return;
         for (int i = std::min(n, int(sizeof line) - 1); i < int(sizeof line) - 1; i++) line[i] = ' ';
         line[sizeof line - 1] = '\n';
         (void) !pwrite(fd, line, sizeof line, 0);
     }
     void set(std::string text) { std::lock_guard g(lock); base = std::move(text); put(); }
-    // over the last ~span: 2 s while writing; 10 s while reading a prompt, whose updates come in uneven steps (layers
-    // of a chunk, then a few small steps for the rest)
-    double rate(size_t count, std::chrono::seconds span = std::chrono::seconds(2)) {
+    double rate(size_t count, std::chrono::seconds span) {
         auto now = Clock::now();
-        if (paused.exchange(false)) window.clear();   // (the speed shown until then stays)
-        window.emplace_back(now, count);
-        while (window.size() > 2 && now - window[1].first >= span) window.pop_front();
-        double dt = std::chrono::duration<double>(now - window.front().first).count();
-        if (window.size() >= 2 && dt > 0.05) last_rate = double(count - window.front().second) / dt;
-        return last_rate;
+        if (paused.exchange(false)) window.samples.clear();   // show the last speed until the next sample
+        return window.rate(now, count, span);
     }
 public:
     StatusFile() {
@@ -67,6 +74,7 @@ public:
         if (!path || !*path) return;
         fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
         if (fd < 0) return;
+        if (const char* v = std::getenv("BUDDY_WRITE_WINDOW"); v && std::string_view(v) == "8") writing_span = std::chrono::seconds(8);
         set("idle");
         refresher = std::thread([this] {
             std::unique_lock g(lock);
@@ -90,7 +98,7 @@ public:
         if (fd >= 0) close(fd);
     }
     // a new phase: the speed window starts over
-    void begin() { since = Clock::now(); window.clear(); last_rate = 0; }
+    void begin() { since = Clock::now(); window.samples.clear(); window.last = 0; }
     void reading(size_t done, size_t total) {
         char t[96];
         double r = rate(done, std::chrono::seconds(10));
@@ -105,7 +113,7 @@ public:
     }
     void writing(size_t tokens) {
         char t[96];
-        double r = rate(tokens);
+        double r = rate(tokens, writing_span);
         std::snprintf(t, sizeof t, "writing %zu %.2f %.1f", tokens, r, std::chrono::duration<double>(Clock::now() - since).count());
         set(t);
     }

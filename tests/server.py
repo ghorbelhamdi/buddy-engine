@@ -94,7 +94,48 @@ def basic():
         assert request(b,400)['error']
     assert request(chat('bad',max_tokens=16385),400)['error']
 
+def tool_turn():
+    # A byte vocabulary with one merge, two small placeholder tensors and no inference.
+    from struct import pack
+    def string(s):
+        b=s.encode()
+        return pack('<Q',len(b))+b
+    def numbers(ns):
+        return pack('<IIQ',9,4,len(ns))+pack('<'+'I'*len(ns),*ns)
+    def strings(ss):
+        return pack('<IIQ',9,8,len(ss))+b''.join(map(string,ss))
+    indirect=iter(range(256,512))
+    vocab=[chr(i if 33<=i<=126 or 161<=i<=172 or i>=174 else next(indirect)) for i in range(256)]
+    vocab+=['ab','<|im_end|>']
+    template=r"# Tools\n' </tools>\n' <tool_call>\n<function={function-name}>'"
+    meta={'general.architecture':pack('<I',8)+string('qwen4exp'),
+          'tokenizer.chat_template':pack('<I',8)+string(template),
+          'tokenizer.ggml.pre':pack('<I',8)+string('qwen4'),
+          'tokenizer.ggml.tokens':strings(vocab),'tokenizer.ggml.merges':strings(['a b']),
+          'tokenizer.ggml.token_type':numbers([1]*257+[3]),
+          'qwen4exp.attention.compress_ratios':numbers([4]*41)}
+    for k,v in {'block_count':41,'embedding_length':2048,'expert_count':256,'expert_used_count':8,
+                'hyper_connection.count':4,'ssm.state_size':128,'attention.head_count':16,
+                'attention.head_count_kv':2,'attention.key_length':256,'full_attention_interval':4,
+                'attention.indexer.key_length':128,'attention.indexer.head_count':4,
+                'attention.indexer.top_k':2048,'context_length':32768,'nextn_predict_layers':1}.items():
+        meta['qwen4exp.'+k]=pack('<II',4,v)
+    h=pack('<4sIQQ',b'GGUF',3,2,len(meta))+b''.join(string(k)+v for k,v in meta.items())
+    h+=string('per_layer_token_embd.weight')+pack('<IQQIQ',2,1,1,0,0)
+    h+=string('token_embd.weight')+pack('<IQQIQ',2,1,len(vocab),0,32)
+    with tempfile.TemporaryDirectory() as d:
+        path=Path(d)/'fixture'
+        path.write_bytes(h+bytes(-len(h)%32+32+4*len(vocab)))
+        log=Path(d)/'timing'
+        subprocess.run([test,path],env={**os.environ,'BUDDY_TIMINGS_LOG':str(log)},check=True)
+        rows=[dict(x.split('=') for x in line.split()[1:]) for line in log.read_text().splitlines()
+              if line.startswith('writing ')]
+        assert [(r['tokens'],r['proposed'],r['accepted'],r['final']) for r in rows]==[
+            ('33','20','12','0'),('7','4','3','1')]
+        assert float(rows[1]['seconds'])==.8 and rows[0]['gpu_output']=='0'
+
 def contract():
+    tool_turn()
     no_key=subprocess.run([test],env={**os.environ,'BUDDY_ENGINE_KEY':''},capture_output=True,timeout=10)
     assert no_key.returncode and b'BUDDY_ENGINE_KEY' in no_key.stderr
     with server([test]):

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Four workgroups per head. Each keeps 32 state rows across eight tokens.
+// delta_finish normalizes the results after all four have written their rows.
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer QKVb { float QKV[]; };
+layout(binding=1,std430) readonly buffer BAb { float BA[]; };
+layout(binding=2,std430) readonly buffer Pb { float PRM[]; };
+layout(binding=3,std430) buffer Mb { vec4 M[]; };
+layout(binding=4,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform PC { uint col; } pc;
+shared float qs[128], ks[128], part[128];
+void main() {
+    uint t = gl_LocalInvocationID.x, q = t % 4u, l0 = q * 32u, first = t - q;
+    uint h = gl_WorkGroupID.x / 4u, kh = h % 16u;
+    uint j = (gl_WorkGroupID.x % 4u) * 32u + t / 4u;
+    uint base = (gl_WorkGroupID.x * 128u + t) * 8u;
+    vec4 m[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) m[i] = M[base + i];
+    for (uint col = pc.col; col < pc.col + 8u; col++) {
+        uint vo = col * 8192u, bo = col * 64u;
+        qs[t] = QKV[vo + kh * 128u + t]; ks[t] = QKV[vo + 2048u + kh * 128u + t];
+        barrier();
+        float alpha = PRM[32u + h] + BA[bo + 32u + h];
+        float decay = exp(PRM[h] * (alpha > 20.0 ? alpha : log(1.0 + exp(alpha))));
+        float beta = 1.0 / (1.0 + exp(-BA[bo + h]));
+        float mk = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            mk += dot(m[i], vec4(ks[l0 + 4u * i], ks[l0 + 4u * i + 1u], ks[l0 + 4u * i + 2u], ks[l0 + 4u * i + 3u]));
+        }
+        part[t] = mk;
+        barrier();
+        mk = (part[first] + part[first + 1u]) + (part[first + 2u] + part[first + 3u]);
+        float diff = beta * (QKV[vo + 4096u + 128u * h + j] - mk * decay);
+        float yq = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            vec4 kv = vec4(ks[l0 + 4u * i], ks[l0 + 4u * i + 1u], ks[l0 + 4u * i + 2u], ks[l0 + 4u * i + 3u]);
+            m[i] = m[i] * decay + diff * kv;
+            yq += dot(m[i], vec4(qs[l0 + 4u * i], qs[l0 + 4u * i + 1u], qs[l0 + 4u * i + 2u], qs[l0 + 4u * i + 3u]));
+        }
+        barrier();   // (every lane has read part for mk)
+        part[t] = yq;
+        barrier();
+        float y = ((part[first] + part[first + 1u]) + (part[first + 2u] + part[first + 3u])) / sqrt(128.0);
+        if (q == 0u) Y[col * 4096u + 128u * h + j] = y;
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; i++) M[base + i] = m[i];
+}

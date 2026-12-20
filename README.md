@@ -112,6 +112,15 @@ only, needs the module from `dsp/build.sh`).
 | Environment variable | |
 |---|---|
 | `BUDDY_ENGINE_KEY` | The server's key (required by `serve`) |
+| `BUDDY_PROMPT_TILE=32` | Experimental 32-token GPU prompt projections. Uses grouped experts and the default K-quant lane counts. |
+| `BUDDY_DELTA_BLOCK=8` | Experimental GPU recurrence for eight prompt tokens at a time. Works with or without prompt tiling. |
+| `BUDDY_ATTN_VEC=1` | Read four query floats together in GPU prompt attention. Works with 8 and 32 columns. |
+| `BUDDY_PROMPT_CPU=1` | Reuse the chunk's rotary tables and expert inputs. Quantize grouped expert inputs with NEON on ARM64 dot-product builds. |
+| `BUDDY_DRAFT_GROUP=8` | With GPU layers and MTP, submit eight prompt observations together in order. |
+| `BUDDY_Q5_PAIRS=1` | With `BUDDY_PROMPT_TILE=32`, store even and odd Q5_K groups separately in shared memory. |
+| `BUDDY_TIMINGS_LOG=FILE` | Append prompt timings, prefix comparisons and writing intervals of about 3 s. Prompt CPU fields sum to prompt wall time less GPU fence waits. Writing times can overlap. |
+| `BUDDY_WRITE_WINDOW=8` | Show writing speed over about 8 s instead of 2 s in the status file. Only affects the display. |
+| `BUDDY_KEEP_TOOLS=1` | Keep the exact tokens of a completed tool call when the next request returns the same structured turn with a linked tool result. This can change the next answer compared with encoding the rendered text again. |
 | `BUDDY_SKIN_LIMIT` | The temperature to pause at, 45 to 55 °C (53 by default) |
 | `BUDDY_THINK=1` | Let the model think before it answers, when a request doesn't say |
 | `BUDDY_SYSTEM_CACHE_DIR` | Keep what was read of system prompts in this folder, so the next start doesn't read them again. The files hold those prompts unencrypted |
@@ -134,6 +143,25 @@ only, needs the module from `dsp/build.sh`).
 `tests/check.sh` runs the tests that need no model (with the same `DOTPROD`, `VULKAN` and `SERVER` as the build).
 
 Load model files you trust only: the reader checks their layout, not where they come from.
+
+The experimental prompt switches are off by default. To check them on made-up data and time the kernels on the phone,
+use the system Vulkan driver as above. Each test compares the outputs byte for byte with the original shaders.
+
+```sh
+nice clang++ -std=c++20 -O3 -march=armv8.2-a+dotprod tests/gpu_prompt_tile.cpp -lvulkan -o build/gpu_prompt_tile
+nice clang++ -std=c++20 -O3 -march=armv8.2-a+dotprod tests/gpu_delta_block.cpp -lvulkan -o build/gpu_delta_block
+nice clang++ -std=c++20 -O3 -march=armv8.2-a+dotprod tests/gpu_attn_prompt.cpp -lvulkan -o build/gpu_attn_prompt
+build/gpu_prompt_tile
+build/gpu_delta_block
+build/gpu_attn_prompt
+```
+
+Check the CPU expert inputs and prompt time accounting separately.
+
+```sh
+nice clang++ -std=c++20 -O3 -march=armv8.2-a+dotprod tests/prompt_cpu.cpp -o build/prompt_cpu
+build/prompt_cpu
+```
 
 ## Licence
 

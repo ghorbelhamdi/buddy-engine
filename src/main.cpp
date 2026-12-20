@@ -209,6 +209,7 @@ int main(int argc, char** argv) try {
             if(cache) cache->report(std::cerr);
             return 0;
         }
+        Sampler picker;   // (the command line's generate stays greedy: always the same answer for a test)
         double decode_seconds=0;
         uint32_t produced=0;
         uint32_t last=0;
@@ -216,8 +217,8 @@ int main(int argc, char** argv) try {
         while(produced<limit && !done) {
             auto start=std::chrono::steady_clock::now();
             std::vector<uint32_t> chosen;
-            if(!produced) chosen={spec?spec->start(suffix):greedy(ref.prefill(suffix))};
-            else if(spec && limit-produced>=2) chosen=spec->next(last);
+            if(!produced) chosen={spec?spec->start(suffix,picker):greedy(ref.prefill(suffix))};
+            else if(spec && limit-produced>=2) chosen=spec->next(last,picker);
             else chosen={greedy(ref.prefill({&last,1}))};
             if(timings) {
                 double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();

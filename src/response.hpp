@@ -93,10 +93,18 @@ public:
     Json run(const Check& check,const Check& completed={}) {
         chunk({{"role","assistant"}});
         bool eos=plan.run([&](View piece){return feed(piece);},check);
-        if(completed) completed();
+        if(completed && !plan.remember) completed();
         bool complete=eos || stopped;
         Json calls;
-        if(tool && complete) calls=decode_calls(pending,req.functions,id);
+        Message answer;
+        if(tool && complete) calls=decode_calls(pending,req.functions,id,plan.remember && eos?&answer:nullptr);
+        if(plan.remember) {
+            if(eos && !calls.empty()) {
+                answer.role="assistant"; answer.content=plain; answer.reasoning=reasoning;
+                plan.remember(req.chat,std::move(answer));
+            }
+            if(completed) completed();
+        }
         if(calls.empty()) append(pending);
         else if(send) {
             for(size_t i=0;i<calls.size();i++) calls[i]["index"]=i;

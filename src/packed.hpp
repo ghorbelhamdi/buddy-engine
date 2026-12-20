@@ -40,6 +40,33 @@ inline Activation quantize(std::span<const float,64> x) {
         a.q[i]=int8_t(std::clamp(std::round(x[i]/a.scale),-127.f,127.f));
     return a;
 }
+// Same division and ties away from zero as quantize. Also return the byte sum.
+inline float quantize_sum(std::span<const float,64> x,int8_t* out,int32_t& sum) {
+    sum=0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    auto peak=vdupq_n_f32(0);
+    for(int i=0;i<64;i+=4) peak=vmaxq_f32(peak,vabsq_f32(vld1q_f32(x.data()+i)));
+    float m=vmaxvq_f32(peak);
+    require(std::isfinite(m),"nonfinite input");
+    float scale=m/127;
+    if(scale==0) {std::memset(out,0,64); return scale;}
+    auto q=[&](int i) {
+        return vcvtaq_s32_f32(vdivq_f32(vld1q_f32(x.data()+i),vdupq_n_f32(scale)));
+    };
+    for(int i=0;i<64;i+=16) {
+        auto lo=vcombine_s16(vqmovn_s32(q(i)),vqmovn_s32(q(i+4)));
+        auto hi=vcombine_s16(vqmovn_s32(q(i+8)),vqmovn_s32(q(i+12)));
+        auto bytes=vmaxq_s8(vcombine_s8(vqmovn_s16(lo),vqmovn_s16(hi)),vdupq_n_s8(-127));
+        vst1q_s8(out+i,bytes);
+        sum+=vaddlvq_s8(bytes);
+    }
+    return scale;
+#else
+    auto a=quantize(x);
+    for(int i=0;i<64;i++) {out[i]=a.q[i]; sum+=a.q[i];}
+    return a.scale;
+#endif
+}
 template<int bits> Block<bits> pack(std::span<const float,64> x) {
     Block<bits> b{};
     constexpr int m=b.limit;

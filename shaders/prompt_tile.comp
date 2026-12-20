@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// One workgroup reads a strip of rows for 32 tokens. Decode into shared memory,
+// then reuse each activation across the rows. Keep the x8 partial sums separate.
+#if BITS == 8
+#define PAIR 1
+#define LANES 32
+#define ROWS 2
+#define WG 256
+#else
+#define PAIR 2
+#if BITS == 4
+#define LANES 4
+#define ROWS 8
+#define WG 128
+#elif defined(Q5_PAIRS)
+// At width 256 only four pairs contribute, as in the eight-column kernel.
+#ifdef SHORT_ROW
+#define LANES 4
+#else
+#define LANES 8
+#endif
+#define ROWS 4
+#define WG 128
+#else
+#define LANES 8
+#define ROWS 4
+#define WG 64
+#endif
+#endif
+#define TOKENS (WG / LANES)
+#define NC (32 / TOKENS)
+layout(local_size_x=WG) in;
+layout(binding=1,std430) readonly buffer Xb { ivec4 X[]; };
+layout(binding=2,std430) readonly buffer XSb { float XS[]; };
+#if BITS == 8
+layout(binding=0,std430) readonly buffer Wb { uint W[]; };
+layout(binding=3,std430) writeonly buffer Yb { float Y[]; };
+#else
+layout(binding=0,std430) readonly buffer Wb { uvec4 W[]; };
+layout(binding=3,std430) readonly buffer XSUMb { int XSUM[]; };
+layout(binding=4,std430) writeonly buffer Yb { float Y[]; };
+#endif
+layout(push_constant) uniform P { uint rows; uint groups; } p;   // groups of 32 per row
+
+shared ivec4 wa[ROWS * LANES * PAIR], wb[ROWS * LANES * PAIR];
+#if BITS == 8
+shared float factors[ROWS * LANES];
+#else
+shared vec2 factors[ROWS * LANES * PAIR];
+#endif
+shared float red[ROWS][32][LANES];
+
+#if BITS == 8
+void decode(uint i, uint group) {
+    uint w = group * 17u / 2u;
+    bool odd = (group & 1u) != 0u;
+    vec2 d = unpackHalf2x16(W[w]);
+    factors[i] = odd ? d.y : d.x;
+    int q[8];
+    [[unroll]] for (uint k = 0u; k < 8u; k++)
+        q[k] = int(odd ? W[w + k + 1u] : (W[w + k] >> 16u) | (W[w + k + 1u] << 16u));
+    wa[i] = ivec4(q[0], q[1], q[2], q[3]);
+    wb[i] = ivec4(q[4], q[5], q[6], q[7]);
+}
+#else
+void decode(uint i, uint group) {
+    uint g = group % 8u, base = group / 8u * (BITS == 4 ? 9u : 11u);
+    uvec4 head = W[base];
+    vec2 dm = unpackHalf2x16(head.x);
+    uint shift = (g % 4u) * 8u;
+    uint a = head.y >> shift, b = head.z >> shift, c = head.w >> shift;
+    uint s = g < 4u ? a & 63u : (c & 15u) | ((a >> 2u) & 48u);
+    uint m = g < 4u ? b & 63u : ((c >> 4u) & 15u) | ((b >> 2u) & 48u);
+    factors[i] = dm * vec2(s, m);
+    uint off = base + (BITS == 4 ? 1u : 3u) + 2u * (g / 2u);
+    uvec4 lo = (W[off] >> (4u * (g & 1u))) & 0x0f0f0f0fu;
+    uvec4 hi = (W[off + 1u] >> (4u * (g & 1u))) & 0x0f0f0f0fu;
+#if BITS == 5
+    lo |= ((W[base + 1u] >> g) & 0x01010101u) << 4u;
+    hi |= ((W[base + 2u] >> g) & 0x01010101u) << 4u;
+#endif
+    wa[i] = ivec4(lo);
+    wb[i] = ivec4(hi);
+}
+#endif
+int dots(ivec4 a, ivec4 b) {
+    return dotPacked4x8EXT(a.x, b.x) + dotPacked4x8EXT(a.y, b.y)
+         + dotPacked4x8EXT(a.z, b.z) + dotPacked4x8EXT(a.w, b.w);
+}
+void main() {
+    uint t = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * ROWS;
+    uint lane = t % LANES, token = t / LANES;
+    float acc[ROWS][NC];
+    [[unroll]] for (uint r = 0; r < ROWS; r++)
+        [[unroll]] for (uint c = 0; c < NC; c++) acc[r][c] = 0.0;
+    for (uint start = 0; start < p.groups; start += PAIR * LANES) {
+        barrier();
+        if (t < ROWS * PAIR * LANES) {
+            uint r = t / (PAIR * LANES), g = t % (PAIR * LANES);
+#ifdef Q5_PAIRS
+            // Store even groups together, then odd. Adjacent lanes read adjacent vectors.
+            uint slot = r * PAIR * LANES + (g % 2) * LANES + g / 2;
+            if (start + g < p.groups) decode(slot, min(row + r, p.rows - 1u) * p.groups + start + g);
+#else
+            if (start + g < p.groups) decode(t, min(row + r, p.rows - 1u) * p.groups + start + g);
+#endif
+        }
+        barrier();
+        [[unroll]] for (uint j = 0; j < PAIR; j++) {
+            uint g = PAIR * lane + j;
+            if (start + g >= p.groups) continue;   // short rows leave the high lanes at zero
+            [[unroll]] for (uint c = 0; c < NC; c++) {
+                uint x = (token + TOKENS * c) * p.groups + start + g;
+                ivec4 a = X[2u * x], b = X[2u * x + 1u];
+                [[unroll]] for (uint r = 0; r < ROWS; r++) {
+#ifdef Q5_PAIRS
+                    uint i = r * PAIR * LANES + j * LANES + lane;
+#else
+                    uint i = r * PAIR * LANES + g;
+#endif
+                    int d = dots(wa[i], a) + dots(wb[i], b);
+#if BITS == 8
+                    acc[r][c] += factors[i] * XS[x] * float(d);
+#else
+                    acc[r][c] += XS[x] * (factors[i].x * float(d) - factors[i].y * float(XSUM[x]));
+#endif
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; r++)
+        [[unroll]] for (uint c = 0; c < NC; c++) red[r][token + TOKENS * c][lane] = acc[r][c];
+    barrier();
+    // The x8 tree halves the lane stride at each step.
+    for (uint i = t; i < ROWS * 32; i += WG) {
+        uint r = i % ROWS, c = i / ROWS;
+        float z[LANES];
+        [[unroll]] for (uint k = 0; k < LANES; k++) z[k] = red[r][c][k];
+        [[unroll]] for (uint step = LANES / 2; step > 0; step >>= 1)
+            [[unroll]] for (uint k = 0; k < step; k++) z[k] += z[k + step];
+        if (row + r < p.rows) Y[c * p.rows + row + r] = z[0];
+    }
+}
