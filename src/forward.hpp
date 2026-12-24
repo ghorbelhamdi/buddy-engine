@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <deque>
+#include <future>
 #include <sys/mman.h>
 #include <unistd.h>
 #include "weights.hpp"
@@ -212,6 +214,12 @@ struct SparseKeys {
 class GpuLayers;
 // Ordinary batches still fit the eight-column expert path, including a chunk tail.
 inline constexpr size_t gpu_batch=8;
+// A writing step reads the last token and up to verify_columns-1 drafts. BUDDY_DRAFTS: how many at most (1 to 3).
+inline constexpr size_t verify_columns=4;
+inline size_t drafts_max() {
+    static const size_t n=[] {const char* v=getenv("BUDDY_DRAFTS"); return v?std::clamp<size_t>(size_t(std::atoi(v)),1,verify_columns-1):verify_columns-1;}();
+    return n;
+}
 inline const bool draft_group=[] {
     const char* v=std::getenv("BUDDY_DRAFT_GROUP");
     return v && View(v)=="8";
@@ -268,7 +276,7 @@ struct Reference : SequenceState {
     GpuLayers* layers=nullptr;   // --gpu-layers: decode steps on the GPU (src/gpu_layers.hpp)
     bool gpu_state=false;        // the GPU holds the newest recurrent and KV state
     void sync_states(bool to_gpu);
-    void gpu_verified(bool accepted);
+    void gpu_verified(size_t accepted);
 #endif
     // The CPU copy of the sequence state is replaced (reset, prefix install): the GPU copy is stale.
     void state_replaced() {
@@ -561,6 +569,7 @@ struct Reference : SequenceState {
         }();
         (void)random_access;
         Vec emb(2048);
+        std::array<uint64_t,16> rows;
         uint64_t hash=token*get("layer_multipliers");
         auto end=get("eos_token_id");
         bool boundary=false;
@@ -572,13 +581,57 @@ struct Reference : SequenceState {
                 int h=(age-1)*8+g;
                 size_t vocab=get("head_vocab_sizes",h);
                 require(vocab>0,"empty PLE table");
-                auto index=hash%vocab+get("head_offsets",h);
-                decode(table,index,Output(emb).subspan(h*128,128));
+                rows[size_t(h)]=hash%vocab+get("head_offsets",h);
             }
         }
+        // all sixteen asked for before the first is touched: the storage reads them side by side
+        static const uintptr_t page=uintptr_t(sysconf(_SC_PAGESIZE));
+        for(auto r:rows) {
+            const uintptr_t a=uintptr_t(table.data.data())+uintptr_t(r)*table.stride,b=a+table.stride,first=a&~(page-1);
+            madvise(reinterpret_cast<void*>(first),b-first,MADV_WILLNEED);
+        }
+        for(size_t h=0;h<rows.size();h++) decode(table,rows[h],Output(emb).subspan(h*128,128));
         return emb;
     }
+    // The first half of ple() for a token that will run next (or a draft that may), on a thread of its own: its table
+    // rows and projections need the token and the two before it, not the layers. ple() waits for it.
+    struct PleAhead {
+        std::array<uint32_t,3> tokens;   // the token, the one before, the one before that
+        std::future<std::pair<Vec,Vec>> result;
+    };
+    std::deque<PleAhead> ple_jobs;
+    static std::array<uint32_t,3> ple_tokens(uint32_t token,std::span<const uint32_t> before) {
+        const size_t n=before.size();
+        return {token,n>0?before[n-1]:UINT32_MAX,n>1?before[n-2]:UINT32_MAX};
+    }
+    // before: the tokens before it (at least the last two)
+    void ple_ahead(uint32_t token,std::span<const uint32_t> before) {
+        static const bool off=getenv("BUDDY_NO_PLE_AHEAD")!=nullptr;
+        if(off) return;
+        const auto key=ple_tokens(token,before);
+        for(auto& j:ple_jobs) if(j.tokens==key) return;
+        while(ple_jobs.size()>=2*verify_columns) ple_jobs.pop_front();
+        std::vector<uint32_t> last(before.end()-ptrdiff_t(std::min<size_t>(before.size(),2)),before.end());
+        const Tensor &kw=model.at("blk.1.ple_key.weight"),&vw=model.at("blk.1.ple_value.weight");
+        ple_jobs.push_back({key,std::async(std::launch::async,[this,token,&kw,&vw,last=std::move(last),dot=gguf_dot::enabled] {
+            // (these are per thread; the worker lanes belong to the request's thread)
+            auto begin=[dot] {gguf_dot::enabled=dot; serial_rows=true; prefer_fast_cores();};
+            begin();
+            auto emb=ple_embedding(token,last);
+            auto key=std::async(std::launch::async,[&] {begin(); return matvec(kw,emb,0);});
+            auto value=matvec(vw,emb,0);
+            return std::pair{key.get(),std::move(value)};
+        })});
+    }
     void ple(Vec& streams,uint32_t token) {
+        const auto key=ple_tokens(token,history);
+        for(auto j=ple_jobs.begin();j!=ple_jobs.end();++j) if(j->tokens==key) {
+            auto job=std::move(j->result);
+            ple_jobs.erase(j);
+            auto [k,v]=job.get();
+            ple_finish(streams,k,v);
+            return;
+        }
         auto emb=ple_embedding(token,history);
         ple_finish(streams,linear("ple_key",emb),linear("ple_value",emb));
     }
@@ -695,15 +748,19 @@ struct Reference : SequenceState {
     }
     struct Verification {
         std::array<LayerState,40> scratch;
-        Vec ple;
-        void finish(Reference& target,bool accept) {
-            if(!accept) {
-                target.history.pop_back();
-                target.ple_history.swap(ple);
+        std::array<Vec,verify_columns-1> ple;   // before each draft column
+        // accepted: how many of the step's drafts (the CPU path always has one) are kept
+        void finish(Reference& target,size_t accepted,size_t drafts=1) {
+            require(accepted<=drafts && drafts<verify_columns,"verified drafts");
+            if(accepted<drafts) {
+                target.history.resize(target.history.size()-(drafts-accepted));
+                target.ple_history.swap(ple[accepted]);
             }
 #ifdef BUDDY_VULKAN
-            if(target.gpu_state) {target.gpu_verified(accept); return;}   // the GPU holds the states
+            if(target.gpu_state) {target.gpu_verified(accepted); return;}   // the GPU holds the states
 #endif
+            require(drafts==1,"one draft a step on the CPU");
+            const bool accept=accepted;
             size_t n=target.history.size();
             for(size_t i=0;i<scratch.size();i++) {
                 auto& state=target.states[i];
@@ -730,7 +787,7 @@ struct Reference : SequenceState {
 #endif
     Batch forward(std::span<const uint32_t> tokens,Scores mode=Scores::all,
                   Batch* hidden=nullptr,Verification* verify=nullptr) {
-        require(!verify || tokens.size()==2,"verification needs two inputs");
+        require(!verify || (tokens.size()>=2 && tokens.size()<=verify_columns),"verification needs a token and its drafts");
         size_t count=tokens.size(),base=history.size();
         require(count>0 && count<=std::max<size_t>(512,prompt_step()) && base<=context && count<=context-base,"batch or context overflow");
         struct Step {
@@ -747,7 +804,7 @@ struct Reference : SequenceState {
         mid_step=true;
 #ifdef BUDDY_VULKAN
         if(layers) {
-            if(((count==1 && !verify) || (count==2 && verify)) && base+count<=gpu_positions) return forward_gpu(tokens,mode,hidden,verify);
+            if(((count==1 && !verify) || (count>=2 && verify)) && base+count<=gpu_positions) return forward_gpu(tokens,mode,hidden,verify);
             if(count>2 && !verify && base+count<=gpu_positions && !getenv("BUDDY_CPU_PREFILL")) {
                 // a prompt batch: eight tokens per GPU step while more than eight are left and no scores are asked for
                 // them (the weights are read once for all eight), else two (both are real tokens, so the second
@@ -775,7 +832,7 @@ struct Reference : SequenceState {
                     else if(n==2) {
                         Verification pair;
                         part=forward_gpu(tokens.subspan(i,2),m,hidden?&h:nullptr,&pair);
-                        gpu_verified(true);
+                        gpu_verified(1);
                     } else part=forward_gpu(tokens.subspan(i,1),m,hidden?&h:nullptr,nullptr);
                     for(auto& v:part) logits.push_back(std::move(v));
                     for(auto& v:h) all_hidden.push_back(std::move(v));
@@ -804,7 +861,7 @@ struct Reference : SequenceState {
             Batch inputs(count);
             if(i==1) {
                 for(size_t c=0;c<count;c++) {
-                    if(verify && c==1) verify->ple=ple_history;
+                    if(verify && c==1) verify->ple[0]=ple_history;
                     ple(h[c],tokens[c]);
                     history.push_back(tokens[c]);
                 }

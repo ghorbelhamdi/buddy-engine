@@ -72,7 +72,7 @@ The engine runs this model in this form only.
 
 ```sh
 export LD_PRELOAD=/system/lib64/libvulkan.so   # Termux: the phone's own Vulkan driver, not Termux's software one
-OPTS="--gguf-dot --mtp --thermal --cache-mib 3072 --readers 8 --gpu-layers --overlay experts-q8-2bit.bme"
+OPTS="--gguf-dot --mtp --thermal --cache-mib 3072 --cache-max-mib 4096 --readers 8 --gpu-layers --overlay experts-q8-2bit.bme"
 MODEL="Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf"
 
 build/buddy-engine $OPTS $MODEL generate 64 'The capital of France is'
@@ -99,9 +99,10 @@ The window is 32,768 tokens.
 | `--gpu-layers` | Everything but the per-layer embeddings on the GPU. Needs `--overlay` and `--cache-mib` |
 | `--overlay FILE` | The 2-bit experts. Comes last before the model's files |
 | `--cache-mib N` | Memory for experts. More means fewer reads and faster writing; `--gpu-layers` needs at least 256 |
+| `--cache-max-mib N` | Let that cache grow to N when enough memory is free at the start |
 | `--readers N` | Threads reading experts from storage (4 by default) |
 | `--gguf-dot` | Integer dot products on the CPU |
-| `--mtp` | Guess a second token at each step |
+| `--mtp` | Guess one to three tokens ahead at each step, as many as look likely enough |
 | `--thermal` | Slow down and pause by the phone's temperature |
 | `--timings` | Print the speed and the cache's use |
 

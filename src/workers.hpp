@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <fstream>
+#include <climits>
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -80,6 +82,27 @@ inline void pin_to(int cpu) {
     sched_setaffinity(0,sizeof(set),&set); // best effort: a refused pin leaves the thread where it was
 #else
     (void)cpu;
+#endif
+}
+
+// Keep the calling thread off the slowest cores (a new thread often starts there). Best effort, once per thread.
+inline void prefer_fast_cores() {
+#ifdef __linux__
+    static const auto fast=[] {
+        std::vector<std::pair<int,long>> cores;
+        long slowest=LONG_MAX;
+        for(int cpu=0;cpu<64;cpu++) {
+            std::ifstream f("/sys/devices/system/cpu/cpu"+std::to_string(cpu)+"/cpufreq/cpuinfo_max_freq");
+            long khz=0;
+            if(!(f>>khz)) break;
+            cores.push_back({cpu,khz}); slowest=std::min(slowest,khz);
+        }
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for(auto [cpu,khz]:cores) if(khz>slowest) CPU_SET(cpu,&set);
+        return set;
+    }();
+    if(CPU_COUNT(&fast)>=2) sched_setaffinity(0,sizeof(fast),&fast);
 #endif
 }
 

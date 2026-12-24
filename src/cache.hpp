@@ -209,7 +209,8 @@ class ExpertCache {
         available.push_front(idx);
         where[idx]=available.begin();
     }
-    int start_read(int key) {
+    // (wake: false when the caller wakes the readers itself, once for several)
+    int start_read(int key,bool wake=true) {
         require(!available.empty(),"every expert slot is in use");
         int idx=available.back();
         if(ahead && slots[idx].key!=none) {
@@ -234,7 +235,7 @@ class ExpertCache {
             std::lock_guard guard(lock);
             for(int part=0;part<3;part++) queue.push_back(idx*3+part);
         }
-        work.notify_all();
+        if(wake) work.notify_all();
         return idx;
     }
     // Update frequency once per layer visit. Scores fade by half after
@@ -421,9 +422,10 @@ public:
         predicted.clear();
         // Pin every hit before a miss can evict a later selection.
         for(size_t i=0;i<ids.size();++i) if(a.slots[i]==none) {
-            a.slots[i]=start_read(256*layer+ids[i]);
+            a.slots[i]=start_read(256*layer+ids[i],false);
             a.in_flight.push_back(a.slots[i]);
         }
+        if(!a.in_flight.empty()) work.notify_all();
         return a;
     }
     void acquire_finish(Acquired& a) {

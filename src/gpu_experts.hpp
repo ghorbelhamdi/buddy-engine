@@ -511,8 +511,8 @@ public:
         for (size_t s = 0; s < routes.size(); s++) { weights(gate_a[s], 6, slot_buffers[s]); weights(down_set[s], 7, slot_buffers[s]); }
         if (!getenv("BUDDY_NO_EXPERT_DEDUP"))
             for (size_t s = 0; s < routes.size(); s++)
-                for (size_t t = 0; t < routes.size(); t++)
-                    if (routes[s].col == 0 && routes[t].col == 1 && !folded[t] && partner[s] == 0xFFFFFFFFu
+                for (size_t t = s + 1; t < routes.size(); t++)
+                    if (routes[s].col != routes[t].col && !folded[s] && !folded[t] && partner[s] == 0xFFFFFFFFu
                         && routes[s].chunk == routes[t].chunk && routes[s].gate == routes[t].gate) {
                         partner[s] = uint32_t(t); folded[t] = 1;
                     }
@@ -550,8 +550,8 @@ public:
         }
         if (!getenv("BUDDY_NO_EXPERT_DEDUP"))
             for (size_t s = 0; s < routes.size(); s++)
-                for (size_t t = 0; t < routes.size(); t++)
-                    if (routes[s].col == 0 && routes[t].col == 1 && !folded[t] && partner[s] == 0xFFFFFFFFu
+                for (size_t t = s + 1; t < routes.size(); t++)
+                    if (routes[s].col != routes[t].col && !folded[s] && !folded[t] && partner[s] == 0xFFFFFFFFu
                         && routes[s].chunk == routes[t].chunk && routes[s].gate == routes[t].gate) {
                         partner[s] = uint32_t(t); folded[t] = 1;
                     }

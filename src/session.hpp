@@ -339,7 +339,7 @@ class Session {
                                         produced,t,(produced-1)/std::max(t,1e-6));
             status.writing(produced);
             if(timing.cpu) timing.writing(spec.get(),produced,t);
-            if(spec && limit-produced>=2) next=spec->next(last,sampler);
+            if(spec && limit-produced>=2) next=spec->next(last,sampler,limit-produced,eos);
             else next={score({&last,1})};
         }
     }

@@ -27,6 +27,11 @@ namespace spv {
 #include "spv_q4k_matvec2.inc"
 #include "spv_q5k_matvec2.inc"
 #include "spv_f32_matvec2.inc"
+#include "spv_q4k_matvec3.inc"
+#include "spv_q5k_matvec3.inc"
+#include "spv_q5k_matvec4.inc"
+#include "spv_f32_matvec3.inc"
+#include "spv_f32_matvec4.inc"
 #include "spv_q4k_matvec8.inc"
 #include "spv_q4k_matvec4.inc"
 #include "spv_q5k_matvec8.inc"
@@ -78,6 +83,9 @@ public:
 private:
     using Buffer = GpuExperts::Buffer;
     GpuExperts& g;
+    // Columns a recorded step can have: 1, 2 to max_drafts + 1 (a verification: the last token and its drafts), a prompt
+    // batch of 8 and optionally one of 32.
+    static constexpr size_t max_drafts = verify_columns - 1, modes = 6;
     struct Kernel { VkDescriptorSetLayout layout{}; VkPipelineLayout pl{}; VkPipeline pipe{}; uint32_t bindings = 0, push = 0; };
     // a dispatch, or (k == nullptr) a buffer copy src -> dst
     struct Step { const Kernel* k; VkDescriptorSet set; std::array<uint32_t, 10> pc; uint32_t gx, gy; const Buffer* src = nullptr; const Buffer* dst = nullptr; uint32_t gz = 1; };
@@ -85,27 +93,30 @@ private:
         bool full = false;
         std::vector<Buffer> weights;
         std::vector<std::string> names;
-        Buffer conv, memory, conv_s, memory_s, keys, values, pending, pending_s, pooled;   // state (+ draft scratch)
-        std::array<std::vector<Step>, 4> steps;   // 1, 2 (verification), 8 and optional 32 columns
+        Buffer conv, memory, keys, values, pending, pooled;   // state
+        // while a step verifies drafts: the recurrent state after draft column k + 1, the indexer's open group after column k
+        std::array<Buffer, max_drafts> conv_s, memory_s, pending_s;
+        std::array<std::vector<Step>, modes> steps;   // by mode(columns)
     };
     VkDescriptorPool pool{};
     VkCommandBuffer cmd{};                          // per call: fix-ups, routed experts, residual add
-    std::array<std::array<VkCommandBuffer, 41>, 4> recorded{};   // [mode(columns)][layer, head = 40], recorded once (no head for a batch)
+    std::array<std::array<VkCommandBuffer, 41>, modes> recorded{};   // [mode(columns)][layer, head = 40], recorded once (no head for a batch)
     // A verification pair's full-attention layers with attn_split_heads instead of attn_split, for long contexts:
     // measured from a 3778-token prompt 4.1 against 6.0 ms a run, but slower with a short one (fewer workgroups).
-    std::array<VkCommandBuffer, 40> recorded_long{};
+    std::array<std::array<VkCommandBuffer, 40>, modes> recorded_long{};
     static constexpr size_t long_from = 1024;   // keys before the pair from which recorded_long is used
     size_t pos_now = 0;
     VkFence fence{};
     VkQueryPool stamps{};   // BUDDY_GPU_STAMPS=1: GPU time of each submission (start, after experts, end)
     Kernel k_mix_norm, k_q8, k_mix_mid, k_q4k, k_q5k, k_mix_combine, k_quant, k_conv, k_rec, k_residual, k_f32, k_topk,
         k_swiglu, k_prep, k_split, k_merge, k_combine, k_pairs, k_dsum, k_q4k2, k_q5k2, k_f322, k_q4kw, k_q5kw, k_iq, k_iscore, k_isel,
-        k_q4k8, k_q5k8, k_f328, k_q88, k_q4k4, k_splith, k_prompt, k_tile4, k_tile5, k_tile5_short, k_tile8, k_tilef, k_conv8, k_rec8, k_finish;
+        k_q4k3, k_q5k3, k_f323, k_q5k4, k_f324, k_q4k8, k_q5k8, k_f328, k_q88, k_q4k4, k_splith, k_prompt, k_tile4, k_tile5, k_tile5_short, k_tile8, k_tilef, k_conv8, k_rec8, k_finish;
     // Columns of a prompt batch: every one a real token, all kept (no draft column, no scratch state). The weights are
     // read once for all of them, which is what makes reading a prompt faster than writing.
     const uint32_t MC = uint32_t(gpu_chunk_batch);
-    static size_t mode(size_t C) { return C == 1 ? 0 : C == 2 ? 1 : C == gpu_batch ? 2 : 3; }
-    const Kernel& f32_kernel(uint32_t C) const { return C > gpu_batch ? k_tilef : C == gpu_batch ? k_f328 : C == 2 ? k_f322 : k_f32; }
+    static size_t mode(size_t C) { return C <= verify_columns ? C - 1 : C == gpu_batch ? 4 : 5; }
+    static bool verifies(size_t C) { return C >= 2 && C <= verify_columns; }
+    const Kernel& f32_kernel(uint32_t C) const { return C > gpu_batch ? k_tilef : C == gpu_batch ? k_f328 : C == 4 ? k_f324 : C == 3 ? k_f323 : C == 2 ? k_f322 : k_f32; }
     VkDescriptorSet combine_set{}, chunk_combine{};
     Buffer CY;   // routed sums for a tile (g.y holds eight columns)
     Buffer& chunk_y() { return MC > gpu_batch ? CY : g.y; }
@@ -136,7 +147,9 @@ private:
     Buffer QG, KN, VN, RAW, ROPE, PART, TOK;   // TOK: per column {pos, n, sel, chunks}
     Buffer SCP, ROP;
     Buffer IQ, ISC, SEL;   // sparse attention indexer: queries [col][512], group scores [col][4096], selection [col][2056]   // next layer's router applied to this layer's FFN input: expert prediction for prefetching
-    enum Fixup { none, accept, reject } fixup = none;
+    static constexpr int none = -1;
+    int fixup = none;          // drafts the last verification accepted, until their state is in place
+    size_t fixup_drafts = 0;   // of how many
     size_t cols_now = 1;
 
     Kernel kernel(std::span<const uint32_t> code, uint32_t bindings, uint32_t push) {
@@ -247,14 +260,14 @@ private:
             S.push_back({&k, ds, {rows, cols / 32}, (rows + strip - 1) / strip, 1});
             return;
         }
-        if (t.type == 8) { uint32_t l = q8_lanes(cols / 32); const Kernel& k8 = C == gpu_batch ? k_q88 : k_q8; S.push_back({&k8, set(k_q8, {&w, &q, &qs, &out}), {rows, cols / 32, cols / 4, rows, l, C}, (rows + 64 / l - 1) / (64 / l), 1}); }
+        if (t.type == 8) { uint32_t l = q8_lanes(cols / 32); const Kernel& k8 = C > 2 ? k_q88 : k_q8; S.push_back({&k8, set(k_q8, {&w, &q, &qs, &out}), {rows, cols / 32, cols / 4, rows, l, C}, (rows + 64 / l - 1) / (64 / l), 1}); }
         else if (t.type == 12 || t.type == 13) {
             uint32_t l = k_lanes(cols / 256, uint32_t(t.type));
             // 1 column: inputs staged in shared memory up to 4096 columns, read through the caches beyond (the staging
             // array is sized for 4096: larger shared memory cut occupancy by half); 2 columns: always through the caches
             const bool wide = cols > 4096;
-            const Kernel& k = t.type == 12 ? (C == gpu_batch ? k_q4k8 : C == 2 ? k_q4k2 : wide ? k_q4kw : k_q4k)
-                                           : (C == gpu_batch ? k_q5k8 : C == 2 ? k_q5k2 : wide ? k_q5kw : k_q5k);
+            const Kernel& k = t.type == 12 ? (C == gpu_batch ? k_q4k8 : C == 4 ? k_q4k4 : C == 3 ? k_q4k3 : C == 2 ? k_q4k2 : wide ? k_q4kw : k_q4k)
+                                           : (C == gpu_batch ? k_q5k8 : C == 4 ? k_q5k4 : C == 3 ? k_q5k3 : C == 2 ? k_q5k2 : wide ? k_q5kw : k_q5k);
             // Q4_K with 8 columns in one kernel ran 11x slower than with 2 while its column loops were not unrolled
             // (the running sums went to memory); unrolled, one 8-column run takes 528 us against 2 x 286 for groups of
             // 4. BUDDY_Q4K_COLS=2 or 4: the batch's columns in groups of that many, each at its column offset.
@@ -322,17 +335,18 @@ private:
                     S.push_back({&k_finish, finish, {c}, 32, 8});
                 }
             } else {
-                // A verification pair advances the real state only for column zero.
-                for (uint32_t c = 0; c < (C == 2 ? 1 : C); c++) {
+                // A verification advances the real state only for column zero.
+                for (uint32_t c = 0; c < (verifies(C) ? 1 : C); c++) {
                     S.push_back({&k_conv, set(k_conv, {&Z, &L.conv, &TAPS, &QKV}), {c}, 64, 1});
                     S.push_back({&k_rec, set(k_rec, {&QKV, &Z, &BA, &PRM, &L.memory, &L.memory, &Y, &YQ, &YS, &YSUM}), {c}, 32, 1});
                 }
             }
-            if (C == 2) {   // the draft column continues from column 0's state into scratch state
-                if (!L.conv_s.buffer) { L.conv_s = zeros(3 * 8192 * 4); L.memory_s = zeros(32 * 128 * 128 * 4); }
-                S.push_back({nullptr, VK_NULL_HANDLE, {}, 0, 0, &L.conv, &L.conv_s});
-                S.push_back({&k_conv, set(k_conv, {&Z, &L.conv_s, &TAPS, &QKV}), {1}, 64, 1});
-                S.push_back({&k_rec, set(k_rec, {&QKV, &Z, &BA, &PRM, &L.memory, &L.memory_s, &Y, &YQ, &YS, &YSUM}), {1}, 32, 1});
+            if (verifies(C)) for (uint32_t c = 1; c < C; c++) {   // each draft column goes on from the state before it, into its own
+                auto &conv = L.conv_s[c - 1], &memory = L.memory_s[c - 1];
+                if (!conv.buffer) { conv = zeros(3 * 8192 * 4); memory = zeros(32 * 128 * 128 * 4); }
+                S.push_back({nullptr, VK_NULL_HANDLE, {}, 0, 0, c == 1 ? &L.conv : &L.conv_s[c - 2], &conv});
+                S.push_back({&k_conv, set(k_conv, {&Z, &conv, &TAPS, &QKV}), {c}, 64, 1});
+                S.push_back({&k_rec, set(k_rec, {&QKV, &Z, &BA, &PRM, c == 1 ? &L.memory : &L.memory_s[c - 2], &memory, &Y, &YQ, &YS, &YSUM}), {c}, 32, 1});
             }
             auto [to, WO] = add("ssm_out"); matvec(S, C, to, WO, YQ, YS, YSUM, YA);
         } else {
@@ -351,13 +365,14 @@ private:
             if (!L.keys.buffer) {
                 // (not cleared: only positions already written are read, and untouched pages of a 32K window take no memory)
                 L.keys = g.make(positions * 512 * 4); L.values = g.make(positions * 512 * 4);
-                L.pending = zeros(128 * 4); L.pending_s = zeros(128 * 4); L.pooled = zeros(positions / 4 * 128 * 4);
+                L.pending = zeros(128 * 4); L.pooled = zeros(positions / 4 * 128 * 4);
+                for (auto& b : L.pending_s) b = zeros(128 * 4);
             }
             auto prep = set(k_prep, {&QG, &KN, &VN, &RAW, &NW, &ROPE, &L.keys, &L.values, &L.pending, &L.pooled, &TOK});
             S.push_back({&k_prep, prep, {0}, 19, 1});
-            if (C == 2) {   // pending key after column 0, restored when the draft is rejected
-                S.push_back({nullptr, VK_NULL_HANDLE, {}, 0, 0, &L.pending, &L.pending_s});
-                S.push_back({&k_prep, prep, {1}, 19, 1});
+            if (verifies(C)) for (uint32_t c = 1; c < C; c++) {   // the pending key after each column, put back when the next is rejected
+                S.push_back({nullptr, VK_NULL_HANDLE, {}, 0, 0, &L.pending, &L.pending_s[c - 1]});
+                S.push_back({&k_prep, prep, {c}, 19, 1});
             }
             if (C >= gpu_batch) for (uint32_t c = 1; c < C; c++) S.push_back({&k_prep, prep, {c}, 19, 1});   // each appends its key
             indexer(L, S, C, m, p);
@@ -391,7 +406,8 @@ private:
     }
     void build_head(const Model& m, uint32_t C) {
         auto& L = head_layer;
-        auto& S = L.steps[C - 1];
+        auto& S = L.steps[mode(C)];
+        const Kernel& q8 = C > 2 ? k_q88 : k_q8;
         const Tensor &wd = m.at("output_hc_down.weight"), &wu = m.at("output_hc_up.weight"), &out = m.at("output.weight");
         require(wd.type == 8 && wd.rows == 256 && wd.dim[0] == 8192 && wu.type == 8 && wu.rows == 8192 && wu.dim[0] == 256
                 && out.type == 12 && out.dim[0] == 2048, "gpu layers: output head weights");
@@ -399,9 +415,9 @@ private:
         auto& WD = weight(L, "down", [&] { return raw(wd); });
         auto& WU = weight(L, "up", [&] { return raw(wu); });
         S.push_back({&k_mix_norm, set(k_mix_norm, {&H, &NW, &N1, &Q1, &QS1, &QSUM1}), {0}, 32, C});
-        S.push_back({&k_q8, set(k_q8, {&WD, &Q1, &QS1, &D1}), {256, 256, 2048, 256, 32, C}, 128, 1});
+        S.push_back({&q8, set(k_q8, {&WD, &Q1, &QS1, &D1}), {256, 256, 2048, 256, 32, C}, 128, 1});
         S.push_back({&k_mix_mid, set(k_mix_mid, {&D1, &G1, &MQ1, &MQS1, &MQSUM1}), {256, 0}, C, 1});
-        S.push_back({&k_q8, set(k_q8, {&WU, &MQ1, &MQS1, &GT1}), {8192, 8, 64, 8192, 8, C}, 8192 / 8, 1});
+        S.push_back({&q8, set(k_q8, {&WU, &MQ1, &MQS1, &GT1}), {8192, 8, 64, 8192, 8, C}, 8192 / 8, 1});
         S.push_back({&k_mix_combine, set(k_mix_combine, {&N1, &GT1, &X1, &XQ, &XS, &XSUM}), {0}, 8, C});
         // vocabulary rows in pieces of at most 128 MiB (the storage buffer range)
         const size_t row_bytes = out.data.size() / out.rows, per = ((128u << 20) / row_bytes) / 4 * 4;
@@ -410,8 +426,8 @@ private:
             auto& w = weight(L, "vocabulary " + std::to_string(c), [&] {
                 auto b = g.make(n * row_bytes); std::memcpy(b.data, out.data.data() + r0 * row_bytes, n * row_bytes); return b;
             });
-            if (logit_parts.size() <= c) { logit_parts.push_back(zeros(2 * n * 4)); part_rows.push_back(n); }
-            S.push_back({C == 2 ? &k_q4k2 : &k_q4k, set(k_q4k, {&w, &XQ, &XS, &XSUM, &logit_parts[c]}), {uint32_t(n), 8, k_lanes(8), C, uint32_t(n)}, uint32_t((n + 64 / k_lanes(8) - 1) / (64 / k_lanes(8))), 1});
+            if (logit_parts.size() <= c) { logit_parts.push_back(zeros(verify_columns * n * 4)); part_rows.push_back(n); }
+            S.push_back({C == 4 ? &k_q4k4 : C == 3 ? &k_q4k3 : C == 2 ? &k_q4k2 : &k_q4k, set(k_q4k, {&w, &XQ, &XS, &XSUM, &logit_parts[c]}), {uint32_t(n), 8, k_lanes(8), C, uint32_t(n)}, uint32_t((n + 64 / k_lanes(8) - 1) / (64 / k_lanes(8))), 1});
         }
     }
 
@@ -449,7 +465,7 @@ private:
         EG = zeros(8 * 512 * 4); EU = zeros(8 * 512 * 4); ES = zeros(8 * 512 * 4); ESQ = zeros(8 * 512); ESS = zeros(8 * 16 * 4); ESSUM = zeros(8 * 16 * 4);
         ED = zeros(8 * 2048 * 4); DY = zeros(2048 * 4);
         L.keys = g.make(positions * 512 * 4); L.values = g.make(positions * 512 * 4);
-        L.pending = zeros(128 * 4); L.pending_s = zeros(128 * 4); L.pooled = zeros(positions / 4 * 128 * 4);
+        L.pending = zeros(128 * 4); L.pooled = zeros(positions / 4 * 128 * 4);
         auto streams = [&](std::vector<Step>& S, const Buffer& prev, const Buffer& emb) {
             auto& HN = weight(L, "hnorm", [&] { return floats(m.at(p + "nextn.hnorm.weight")); });
             S.push_back({&k_mix_norm, set(k_mix_norm, {&prev, &HN, &N1, &Q1, &QS1, &QSUM1}), {0}, 32, 1});
@@ -562,11 +578,13 @@ public:
     double wait_seconds = 0;
 
     GpuLayers(GpuExperts& gpu, const Model& m) : g(gpu) {
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40 * 240 * 10};   // (up to four step lists a layer)
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 40 * 240; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40 * 360 * 10};   // (up to six step lists a layer)
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 40 * 360; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
         g.check(g.CreateDescriptorPool(g.device, &dpi, nullptr, &pool), "gpu layers: pool");
         k_mix_norm = kernel(spv::spv_mix_norm, 6, 4); k_q8 = kernel(spv::spv_q8_0_matvec, 4, 24); k_mix_mid = kernel(spv::spv_mix_mid, 5, 8);
         k_q4k = kernel(spv::spv_q4k_matvec, 5, 36); k_q5k = kernel(spv::spv_q5k_matvec, 5, 36);
+        k_q4k3 = kernel(spv::spv_q4k_matvec3, 5, 36); k_q5k3 = kernel(spv::spv_q5k_matvec3, 5, 36); k_f323 = kernel(spv::spv_f32_matvec3, 3, 12);
+        k_q5k4 = kernel(spv::spv_q5k_matvec4, 5, 36); k_f324 = kernel(spv::spv_f32_matvec4, 3, 12);
         k_q4k2 = kernel(spv::spv_q4k_matvec2, 5, 36); k_q5k2 = kernel(spv::spv_q5k_matvec2, 5, 36); k_f322 = kernel(spv::spv_f32_matvec2, 3, 12);
         k_q4k8 = kernel(spv::spv_q4k_matvec8, 5, 36); k_q5k8 = kernel(spv::spv_q5k_matvec8, 5, 36); k_f328 = kernel(spv::spv_f32_matvec8, 3, 12);
         k_q88 = kernel(spv::spv_q8_0_matvec8, 4, 24); k_q4k4 = kernel(spv::spv_q4k_matvec4, 5, 36);
@@ -615,7 +633,8 @@ public:
         SCP = zeros(MC * 256 * 4); ROP = zeros(MC * 32 * 4);
         for (int i = 0; i < 40; i++) {
             layers[i].weights.reserve(32);   // stable addresses for the descriptor sets
-            build(i, m, 1); build(i, m, 2); build(i, m, gpu_batch);
+            for (uint32_t C = 1; C <= drafts_max() + 1; C++) build(i, m, C);
+            build(i, m, gpu_batch);
             if (MC > gpu_batch) build(i, m, MC);
             for (auto& w : layers[i].weights) weight_bytes += w.size;
         }
@@ -629,14 +648,14 @@ public:
                     if (N.names[k] == "ffn_gate_inp_shexp") ws = &N.weights[k];
                 }
                 require(wr && ws, "gpu layers: next router weights");
-                for (uint32_t C = 1; C <= 2; C++) {
-                    auto& S = layers[i].steps[C - 1];
-                    S.push_back({C == 2 ? &k_f322 : &k_f32, set(k_f32, {wr, &X2, &SCP}), {256, 2048, C}, 64, 1});
+                for (uint32_t C = 1; C <= drafts_max() + 1; C++) {
+                    auto& S = layers[i].steps[mode(C)];
+                    S.push_back({&f32_kernel(C), set(k_f32, {wr, &X2, &SCP}), {256, 2048, C}, 64, 1});
                     S.push_back({&k_topk, set(k_topk, {&SCP, ws, &X2, &ROP}), {0}, C, 1});
                 }
             }
         head_layer.weights.reserve(16);
-        build_head(m, 1); build_head(m, 2);
+        for (uint32_t C = 1; C <= drafts_max() + 1; C++) build_head(m, C);
         for (auto& w : head_layer.weights) weight_bytes += w.size;
         HD = zeros(8192 * 4);
         draft_layer.weights.reserve(8);
@@ -658,7 +677,7 @@ public:
                      {&k_q5k, "q5k"}, {&k_q5k2, "q5k"}, {&k_q5k8, "q5k"}, {&k_q4k4, "q4k"}, {&k_q5kw, "q5k wide"}, {&k_mix_combine, "mix_combine"},
                      {&k_conv8, "delta_conv8"}, {&k_rec8, "delta_rec8"}, {&k_finish, "delta_finish"},
                      {&k_quant, "quant"}, {&k_conv, "delta_conv"}, {&k_rec, "delta_rec"}, {&k_residual, "residual"}, {&k_f32, "f32"},
-                     {&k_f322, "f32"}, {&k_f328, "f32"}, {&k_topk, "router_topk"}, {&k_swiglu, "swiglu"}, {&k_prep, "attn_prep"},
+                     {&k_f322, "f32"}, {&k_f328, "f32"}, {&k_q4k3, "q4k"}, {&k_q5k3, "q5k"}, {&k_f323, "f32"}, {&k_q5k4, "q5k"}, {&k_f324, "f32"}, {&k_topk, "router_topk"}, {&k_swiglu, "swiglu"}, {&k_prep, "attn_prep"},
                      {&k_split, "attn_split"}, {&k_splith, "attn_split"}, {&k_prompt, "attn_split"}, {&k_merge, "attn_merge"}, {&k_iq, "idx_q"}, {&k_iscore, "idx_score"}, {&k_isel, "idx_select"}})
                 kernel_names[k] = name;
             VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 3 + detail_max;
@@ -674,6 +693,7 @@ public:
             g.EndCommandBuffer(*c);
         }
         for (size_t C = 0; C <= mode(MC); C++) {
+            if (layers[0].steps[C].empty()) continue;
             cbai.commandBufferCount = uint32_t(recorded[C].size());
             g.check(g.AllocateCommandBuffers(g.device, &cbai, recorded[C].data()), "gpu layers: command buffers");
             for (size_t i = 0; i < recorded[C].size(); i++) {
@@ -681,7 +701,7 @@ public:
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 if (C == mode(MC)) bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;   // (once for every group of a chunk: run_layer)
                 g.BeginCommandBuffer(c, &bi);
-                if (i < 40 || C < 2) steps(c, (i < 40 ? layers[i] : head_layer).steps[C], detail && i < 40);   // (a batch has no head)
+                if (i < 40 || C < verify_columns) steps(c, (i < 40 ? layers[i] : head_layer).steps[C], detail && i < 40);   // (a batch has no head)
                 if (stamps) g.CmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 2);
                 g.EndCommandBuffer(c);
             }
@@ -689,21 +709,24 @@ public:
         if (!getenv("BUDDY_ATTN_HEADS1"))
             for (size_t i = 0; i < 40; i++) {
                 if (!layers[i].full) continue;
-                std::vector<Step> list = layers[i].steps[1];
+                for (size_t C = 2; C <= drafts_max() + 1; C++) {
+                std::vector<Step> list = layers[i].steps[mode(C)];
+                auto& record = recorded_long[mode(C)][i];
                 bool changed = false;
                 for (auto& st : list)
-                    if (st.k == &k_split && st.gz == 2) {
+                    if (st.k == &k_split && st.gz == C) {
                         st.k = &k_splith; st.set = set(k_splith, {&QG, &layers[i].keys, &layers[i].values, &SEL, &PART, &TOK}); st.gx = 16 / SPLIT_HPW;
                         changed = true;
                     }
                 if (!changed) continue;
                 cbai.commandBufferCount = 1;
-                g.check(g.AllocateCommandBuffers(g.device, &cbai, &recorded_long[i]), "gpu layers: command buffer");
+                g.check(g.AllocateCommandBuffers(g.device, &cbai, &record), "gpu layers: command buffer");
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-                g.BeginCommandBuffer(recorded_long[i], &bi);
-                steps(recorded_long[i], list, detail);
-                if (stamps) g.CmdWriteTimestamp(recorded_long[i], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 2);
-                g.EndCommandBuffer(recorded_long[i]);
+                g.BeginCommandBuffer(record, &bi);
+                steps(record, list, detail);
+                if (stamps) g.CmdWriteTimestamp(record, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 2);
+                g.EndCommandBuffer(record);
+                }
             }
         cbai.commandBufferCount = 1;
         g.check(g.AllocateCommandBuffers(g.device, &cbai, &to_host), "gpu layers: command buffer");
@@ -854,6 +877,9 @@ public:
     std::array<uint32_t, 8> predicted(size_t c = 0) const { std::array<uint32_t, 8> a; std::memcpy(a.data(), ROP.data + 128 * c, 32); return a; }
     Vec logits(size_t c = 0) const {
         Vec v;
+        size_t n = 0;
+        for (auto r : part_rows) n += r;
+        v.reserve(n);
         for (size_t k = 0; k < part_rows.size(); k++) {
             auto* p = reinterpret_cast<const float*>(logit_parts[k].data) + c * part_rows[k];
             v.insert(v.end(), p, p + part_rows[k]);
@@ -863,7 +889,7 @@ public:
     // Columns of the token(s) about to run, from position pos: rotary tables and token parameters (same float math
     // as SparseKeys::rotate).
     void position(size_t pos, size_t columns = 1) {
-        require((columns == 1 || columns == 2 || columns == gpu_batch || columns == MC) && pos + columns <= positions, "gpu layers: position beyond the GPU attention window");
+        require(((columns >= 1 && columns <= drafts_max() + 1) || columns == gpu_batch || columns == MC) && pos + columns <= positions, "gpu layers: position beyond the GPU attention window");
         cols_now = columns; pos_now = pos;
         position_into(TOK.data, reinterpret_cast<float*>(ROPE.data), pos, columns);
     }
@@ -881,9 +907,9 @@ public:
             std::memcpy(tok_out + 16 * c, tok, 16);
         }
     }
-    // After a two-column step: keep the draft column's state (accept) or column 0's (reject). Applied by copies at the
-    // start of the next submission.
-    void verified(bool accepted) { fixup = accepted ? accept : reject; }
+    // After a step that verified drafts: keep the state after the last accepted one. Applied by copies at the start of
+    // the next submission.
+    void verified(size_t accepted) { require(verifies(cols_now) && accepted < cols_now, "gpu layers: verified drafts"); fixup = int(accepted); fixup_drafts = cols_now - 1; }
     // One submission, then wait: pending fix-ups, optionally the routed experts of the previous layer
     // (GpuExperts::prepare() done) and their residual add, then optionally layer i's non-expert part or the head.
     void run(int i, bool experts = false, bool head = false) {
@@ -899,8 +925,9 @@ public:
             if (stamps) { g.CmdResetQueryPool(cmd, stamps, 0, detail ? 3 + detail_max : 3); g.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamps, 0); }
             if (fixup != none) {
                 for (auto& L : layers) {
-                    if (fixup == accept && !L.full) { copy(cmd, L.memory_s, L.memory); copy(cmd, L.conv_s, L.conv); }
-                    if (fixup == reject && L.full) copy(cmd, L.pending_s, L.pending);
+                    const size_t kept = size_t(fixup);
+                    if (kept && !L.full) { copy(cmd, L.memory_s[kept - 1], L.memory); copy(cmd, L.conv_s[kept - 1], L.conv); }
+                    if (kept < fixup_drafts && L.full) copy(cmd, L.pending_s[kept], L.pending);
                 }
                 fixup = none;
             }
@@ -925,8 +952,8 @@ public:
             g.EndCommandBuffer(cmd);
             list[n++] = cmd;
         }
-        require(!head || C <= 2, "gpu layers: no head for a prompt batch");
-        if (i >= 0) list[n++] = mode(C) == 1 && pos_now >= long_from && recorded_long[size_t(i)] ? recorded_long[size_t(i)] : recorded[mode(C)][i];
+        require(!head || C <= verify_columns, "gpu layers: no head for a prompt batch");
+        if (i >= 0) list[n++] = pos_now >= long_from && recorded_long[mode(C)][size_t(i)] ? recorded_long[mode(C)][size_t(i)] : recorded[mode(C)][i];
         if (head) list[n++] = recorded[mode(C)][40];
         list[n++] = to_host;
         g.ResetFences(g.device, 1, &fence);
@@ -1159,6 +1186,10 @@ public:
         position_into(in.tok.data, reinterpret_cast<float*>(in.rope.data), pos, 1);
         if (c + 1 == gpu_batch) submit_wait({observe_group_cmd});
     }
+    // A chain of drafts writes keys past the committed ones; only the pending index key can't simply be overwritten.
+    Vec draft_streams() const { auto* p = reinterpret_cast<const float*>(HD.data); return Vec(p, p + 8192); }
+    Vec draft_pending() const { auto* p = reinterpret_cast<const float*>(draft_block.pending.data); return Vec(p, p + 128); }
+    void draft_pending(const Vec& v) { std::memcpy(draft_block.pending.data, v.data(), 128 * 4); }
     void draft_observe_token(std::span<const float> e, std::span<const float> previous, size_t pos) {
         draft_inputs(e, previous, pos);
         submit_wait({observe_cmd});
@@ -1261,7 +1292,7 @@ inline void Reference::sync_states(bool to_gpu) {
     }
     gpu_state=to_gpu;
 }
-inline void Reference::gpu_verified(bool accepted) {layers->verified(accepted);}
+inline void Reference::gpu_verified(size_t accepted) {layers->verified(accepted);}
 inline void Reference::draft_upload(const LayerState& st,size_t count) {layers->draft_upload(st,count);}
 inline Vec Reference::draft_predict(const Vec& e,const Vec& previous,size_t pos) {return layers->draft_predict(e,previous,pos);}
 inline void Reference::draft_download(LayerState& st,size_t count) {layers->draft_download(st,count);}
@@ -1271,7 +1302,7 @@ inline void Reference::draft_observe(const Vec& e,const Vec& previous,size_t pos
 // on the GPU; routed experts through the GPU expert path, one submission per layer.
 inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode,Batch* hidden,Verification* verify) {
     const size_t base=history.size(),C=tokens.size();
-    require(C==1 || (C==2 && verify) || (C==gpu_batch && !verify && mode==Scores::none),
+    require(C==1 || (C>=2 && C<=drafts_max()+1 && verify) || (C==gpu_batch && !verify && mode==Scores::none),
             "gpu layers: one token, two for verification, or a prompt batch without scores");
     require(cache && cache->gpu(),"--gpu-layers needs --gpu-experts");
     if(!gpu_state) sync_states(true);
@@ -1282,12 +1313,16 @@ inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode
         auto streams=layers->streams(c);
         for(int j=0;j<4;++j) std::copy(embed.begin(),embed.end(),streams.begin()+2048*j);
     }
+    {   // (a job already started for a draft is kept)
+        auto next=history;
+        for(auto t:tokens) {ple_ahead(t,next); next.push_back(t);}
+    }
     layers->position(base,C);
     stats.mark(stats.embed);
     auto* gpu=cache->gpu();
     Batch x(C);
     if(cache) cache->prefetch(0);
-    layers->run(0);
+    layers->run(0); 
     for(int i=0;i<40;++i) {
         prefix="blk."+std::to_string(i)+".";
         stats.mark(stats.attention);
@@ -1331,17 +1366,17 @@ inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode
             cache->prefetch_ids(i+1,ids,16);
         } else if(i+1<40 && cache) cache->prefetch(i+1);
         if(i==0) {
-            layers->run(-1,true);
+            layers->run(-1,true); 
             prefix="blk.1.";   // the per-layer embedding weights live under layer 1
             for(size_t c=0;c<C;c++) {
-                if(verify && c==1) verify->ple=ple_history;
+                if(verify && c) verify->ple[c-1]=ple_history;
                 auto streams=layers->streams(c);
                 Vec h(streams.begin(),streams.end());
                 ple(h,tokens[c]);
                 history.push_back(tokens[c]);
                 std::copy(h.begin(),h.end(),streams.begin());
             }
-            layers->run(1);
+            layers->run(1); 
         } else if(i<39) layers->run(i+1,true);
         else layers->run(-1,true,mode!=Scores::none);
         cache->release_all(acq.slots);
@@ -1356,7 +1391,11 @@ inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode
     if(mode==Scores::none) {stats.report(base,C); return {};}
     Batch logits;
     for(size_t c=(mode==Scores::last?C-1:0);c<C;c++) logits.push_back(layers->logits(c));
-    for(auto& col:logits) for(auto v:col) require(std::isfinite(v),"nonfinite logits");
+    for(auto& col:logits) {
+        float zero=0;
+        for(auto v:col) zero+=v*0;   // (anything but 0 from an infinity or a NaN)
+        require(zero==0,"nonfinite logits");
+    }
     stats.mark(stats.head);
     stats.report(base,C);
     return logits;

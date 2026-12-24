@@ -4,6 +4,7 @@
 #include "sample.hpp"
 #include <functional>
 #include <chrono>
+#include <cmath>
 
 namespace buddy {
 inline uint32_t greedy(Input scores) {
@@ -82,7 +83,7 @@ struct Speculator {
     DraftHead draft;
     Reference::Verification verify;
     Vec previous=Vec(8192);
-    size_t proposed=0,accepted=0;
+    size_t proposed=0,accepted=0,steps=0;
     double draft_seconds=0,verify_seconds=0;
     explicit Speculator(Reference& ref):target(ref),draft(ref.model) {
         require(target.history.empty(),"draft needs prompt history");
@@ -148,36 +149,86 @@ struct Speculator {
         auto scores=prefill(tokens,true);
         return sampler.pick(scores);
     }
+    // How sure the draft is of its likeliest token: that token's probability.
+    static double confidence(const Vec& scores,uint32_t id) {
+        const float top=scores[id];
+        float sum=0;
+        for(float v:scores) sum+=std::exp(v-top);
+        return 1/double(sum);
+    }
+    // Another draft is worth its cost while all of them together are likelier right than this (measured: the product of
+    // the drafts' probabilities is close to how often they all are, and at 0.6 a further column pays for itself). BUDDY_DRAFT_MIN overrides it.
+    static double worth() {
+        static const double p=[] {const char* v=getenv("BUDDY_DRAFT_MIN"); return v?std::atof(v):0.6;}();
+        return p;
+    }
+    // The draft head's guesses after 'last': the first from the target's hidden state, each further one from the draft's
+    // own. Leaves the draft at the position after 'last'.
+    std::vector<uint32_t> guesses(uint32_t last,size_t most) {
+        std::vector<uint32_t> out;
+        auto scores=draft.predict(last,previous);
+        out.push_back(greedy(scores));
+#ifdef BUDDY_VULKAN
+        std::vector<uint32_t> before(target.history.end()-ptrdiff_t(std::min<size_t>(target.history.size(),2)),target.history.end());
+        before.push_back(last);
+        if(target.layers) target.ple_ahead(out[0],before);
+        if(most<2 || !draft.gpu_predict) return out;
+        double sure=confidence(scores,out[0]);
+        const size_t at=draft.position;
+        Vec pending;
+        while(out.size()<most && sure>=worth()) {
+            if(pending.empty()) pending=target.layers->draft_pending();
+            auto streams=target.layers->draft_streams();
+            scores=draft.predict(out.back(),streams);
+            const uint32_t id=greedy(scores);
+            sure*=confidence(scores,id);
+            if(sure<worth()) break;
+            before.push_back(out.back());
+            target.ple_ahead(id,before);
+            out.push_back(id);
+        }
+        // (the keys written past 'at' are written again when their tokens are observed)
+        if(!pending.empty()) {target.layers->draft_pending(pending); draft.position=at;}
+#endif
+        return out;
+    }
     // 'last' is already emitted, but not yet part of the target KV. Only
     // target choices are returned. The draft can never supply an unchecked ID: the target draws its own token (sampler)
     // and the draft's guess only says whether the target's scores for the token after it are the ones to draw from.
-    std::vector<uint32_t> next(uint32_t last,Sampler& sampler) {
-        require(target.history.size()==draft.position,"draft position mismatch");
+    // At most 'most' tokens, and none after 'stop'.
+    std::vector<uint32_t> next(uint32_t last,Sampler& sampler,size_t most=2,uint32_t stop=UINT32_MAX) {
+        require(target.history.size()==draft.position && most>=2,"draft position mismatch");
         target.poll_thermal();
         gpu_draft();
         auto t0=std::chrono::steady_clock::now();
-        uint32_t guess=greedy(draft.predict(last,previous));
+        size_t room=1;
+#ifdef BUDDY_VULKAN
+        if(target.layers && target.history.size()+verify_columns<=Reference::gpu_positions) room=std::min(drafts_max(),most-1);
+#endif
+        target.ple_ahead(last,target.history);
+        const auto drafts=guesses(last,room);
         auto t1=std::chrono::steady_clock::now();
-        std::array<uint32_t,2> pair{last,guess};
+        std::vector<uint32_t> step{last};
+        step.insert(step.end(),drafts.begin(),drafts.end());
         Batch hidden;
-        auto scores=target.forward(pair,Reference::Scores::all,&hidden,&verify);
+        auto scores=target.forward(step,Reference::Scores::all,&hidden,&verify);
         auto t2=std::chrono::steady_clock::now();
         draft_seconds+=std::chrono::duration<double>(t1-t0).count();
         verify_seconds+=std::chrono::duration<double>(t2-t1).count();
-        auto actual=sampler.pick(scores[0]);
-        bool match=guess==actual;
-        verify.finish(target,match);
-        ++proposed;
-        if(!match) {
-            previous=std::move(hidden[0]);
-            return {actual};
+        std::vector<uint32_t> out;
+        size_t kept=0;
+        for(;;) {
+            out.push_back(sampler.pick(scores[kept]));
+            if(kept==drafts.size() || out.back()!=drafts[kept] || out.back()==stop) break;
+            ++kept;
         }
-        ++accepted;
+        verify.finish(target,kept,drafts.size());
+        proposed+=drafts.size(); accepted+=kept; ++steps;
         auto t3=std::chrono::steady_clock::now();
-        draft.observe(actual,hidden[0]);
+        for(size_t i=0;i<kept;i++) draft.observe(drafts[i],hidden[i]);
         draft_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t3).count();
-        previous=std::move(hidden[1]);
-        return {actual,sampler.pick(scores[1])};
+        previous=std::move(hidden[kept]);
+        return out;
     }
 };
 }

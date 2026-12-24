@@ -12,6 +12,7 @@
 #ifdef BUDDY_SERVER
 #include "session.hpp"
 #endif
+#include <fstream>
 #include <chrono>
 #include <charconv>
 #include <ctime>
@@ -26,6 +27,13 @@ static uint32_t number(View text) {
     return value;
 }
 
+// What Linux says new programs can take without swapping (0: unknown).
+static size_t memory_available() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while(std::getline(f,line)) if(line.starts_with("MemAvailable:")) return size_t(std::strtoull(line.c_str()+13,nullptr,10))*1024;
+    return 0;
+}
 int main(int argc, char** argv) try {
 #ifdef __ANDROID__
     if(argc && argv[0][0]=='/') prefix::executable=argv[0];
@@ -36,7 +44,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     bool use_npu=false;
-    size_t budget=0, readers=4, prefetch=0;
+    size_t budget=0,budget_max=0, readers=4, prefetch=0;
     const char* saved=nullptr;
     bool adaptive=false,direct=true,vulkan=false,gpu_experts=false,gpu_layers=false,gpu_output=false,parallel_experts=false,timings=false,profile=false,mtp=false;
     while(argc>=2) {
@@ -60,9 +68,10 @@ int main(int argc, char** argv) try {
         if(flag=="--gpu-experts") { gpu_experts=true; --argc; ++argv; continue; }
         if(flag=="--gpu-layers") { gpu_experts=gpu_layers=true; --argc; ++argv; continue; }
         if(flag=="--buffered") { direct=false; --argc; ++argv; continue; }
-        if(flag!="--cache-mib" && flag!="--readers" && flag!="--prefetch") break;
+        if(flag!="--cache-mib" && flag!="--cache-max-mib" && flag!="--readers" && flag!="--prefetch") break;
         require(argc>=3,"expected cache option value");
         if(flag=="--cache-mib") budget=mul(number(argv[2]),1u<<20);
+        else if(flag=="--cache-max-mib") budget_max=mul(number(argv[2]),1u<<20);
         else if(flag=="--prefetch") prefetch=number(argv[2]);
         else readers=number(argv[2]);
         argc-=2; argv+=2;
@@ -94,6 +103,14 @@ int main(int argc, char** argv) try {
         std::cerr<<"Hexagon Q8 self-test passed, mixer offload ready for prompt batches of 4 to 64\n";
     }
     std::unique_ptr<ExpertCache> cache;
+    if(budget && budget_max>budget) {
+        // A bigger cache reads less from storage (4 GB against 3: 40% fewer reads on code), but only from memory that
+        // is free now: beside the cache the engine takes about 2.4 GB, and 1.6 GB stay for the other apps.
+        const size_t beside=size_t(4096)<<20,free=memory_available();
+        const size_t room=free>beside?free-beside:0;
+        budget=std::clamp(room,budget,budget_max);
+        std::cerr<<"expert cache: "<<(budget>>20)<<" MiB ("<<(free>>20)<<" MiB of memory available)\n";
+    }
     require(!(vulkan || prefetch || gpu_experts) || budget,"cache options need --cache-mib");
     if(budget) cache=std::make_unique<ExpertCache>(m,budget,readers,direct,vulkan,prefetch,gpu_experts);
 #ifdef BUDDY_VULKAN
@@ -218,7 +235,7 @@ int main(int argc, char** argv) try {
             auto start=std::chrono::steady_clock::now();
             std::vector<uint32_t> chosen;
             if(!produced) chosen={spec?spec->start(suffix,picker):greedy(ref.prefill(suffix))};
-            else if(spec && limit-produced>=2) chosen=spec->next(last,picker);
+            else if(spec && limit-produced>=2) chosen=spec->next(last,picker,limit-produced,eos);
             else chosen={greedy(ref.prefill({&last,1}))};
             if(timings) {
                 double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
@@ -236,7 +253,7 @@ int main(int argc, char** argv) try {
         }
         if(timings && produced>1) std::cerr<<"decode_steps="<<produced-1<<" seconds="<<decode_seconds
                                           <<" decode_tps="<<(produced-1)/decode_seconds<<'\n';
-        if(timings && spec) std::cerr<<"mtp_proposed="<<spec->proposed<<" accepted="<<spec->accepted
+        if(timings && spec) std::cerr<<"mtp_steps="<<spec->steps<<" mtp_proposed="<<spec->proposed<<" accepted="<<spec->accepted
                                      <<" draft_seconds="<<spec->draft_seconds<<" verify_seconds="<<spec->verify_seconds<<'\n';
     } else if(cmd=="batch") {
         Reference ref(m,cache.get());
