@@ -14,7 +14,7 @@ int main(int argc,char** argv) try {
         std::string body;
         while(std::getline(std::cin,body)) {
             Request request(parse(body));
-            std::cout<<Json::array({request.chat.render(model.main,true),request.chat.render(model.main)}).dump()<<'\n';
+            std::cout<<Json::array({request.chat.render(model.main,true).text,request.chat.render(model.main).text}).dump()<<'\n';
         }
         return 0;
     }

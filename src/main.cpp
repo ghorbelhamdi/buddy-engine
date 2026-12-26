@@ -176,7 +176,7 @@ int main(int argc, char** argv) try {
                 chat.messages.back().calls.back().args.push_back({next(),next()});
             else throw std::runtime_error("invalid chat argument");
         }
-        std::cout << chat.render(m.main,cmd=="render-prefix");
+        std::cout << chat.render(m.main,cmd=="render-prefix").text;
     } else if(cmd=="row") {
         require(argc==6,"row TENSOR INDEX");
         auto& t=m.at(argv[4]);

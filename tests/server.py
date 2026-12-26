@@ -106,13 +106,15 @@ def tool_turn():
         return pack('<IIQ',9,8,len(ss))+b''.join(map(string,ss))
     indirect=iter(range(256,512))
     vocab=[chr(i if 33<=i<=126 or 161<=i<=172 or i>=174 else next(indirect)) for i in range(256)]
-    vocab+=['ab','<|im_end|>']
+    markers=['<|im_end|>','<|im_start|>','<think>','</think>','<tool_call>','</tool_call>']
+    newline=vocab[10]
+    vocab+=['ab',newline*2,*markers]
     template=r"# Tools\n' </tools>\n' <tool_call>\n<function={function-name}>'"
     meta={'general.architecture':pack('<I',8)+string('qwen4exp'),
           'tokenizer.chat_template':pack('<I',8)+string(template),
           'tokenizer.ggml.pre':pack('<I',8)+string('qwen4'),
-          'tokenizer.ggml.tokens':strings(vocab),'tokenizer.ggml.merges':strings(['a b']),
-          'tokenizer.ggml.token_type':numbers([1]*257+[3]),
+          'tokenizer.ggml.tokens':strings(vocab),'tokenizer.ggml.merges':strings(['a b',f'{newline} {newline}']),
+          'tokenizer.ggml.token_type':numbers([1]*258+[3,3]+[4]*4),
           'qwen4exp.attention.compress_ratios':numbers([4]*41)}
     for k,v in {'block_count':41,'embedding_length':2048,'expert_count':256,'expert_used_count':8,
                 'hyper_connection.count':4,'ssm.state_size':128,'attention.head_count':16,

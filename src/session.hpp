@@ -365,6 +365,7 @@ class Session {
         while(cut>0 && tokenizer.piece(ids[cut-1]).find('\n')==std::string::npos) --cut;
         return cut;
     }
+    std::vector<uint32_t> encode(const Prompt& prompt) const {return tokenizer.encode(prompt.text,true,prompt.content);}
     // BUDDY_PROMPT_LOG: one line per request with the prompt's shape (token counts, tool names, message sizes; never
     // their text), to see what makes a prompt long. The file keeps the last 200 lines.
     void layout(const Chat& chat,size_t total,size_t system) const {
@@ -374,8 +375,8 @@ class Session {
         Chat tools_only;
         tools_only.schemas=chat.schemas;
         tools_only.effort=chat.effort;
-        line+=" cut="+std::to_string(marker_cut(tokenizer.encode(chat.render(ref.model.main,true),true)));
-        line+=" tools_block="+std::to_string(tokenizer.encode(tools_only.render(ref.model.main,true),true).size());
+        line+=" cut="+std::to_string(marker_cut(encode(chat.render(ref.model.main,true))));
+        line+=" tools_block="+std::to_string(encode(tools_only.render(ref.model.main,true)).size());
         line+=" tools="+std::to_string(chat.schemas.size())+":";
         for(size_t i=0;i<chat.schemas.size();i++) {
             auto& schema=chat.schemas[i];
@@ -466,13 +467,13 @@ public:
         const char* log=std::getenv("BUDDY_TIMINGS_LOG");
         const bool trace=log && *log;
         Chat::AssistantEnd end{turn?turn->request.messages.size():0};
-        auto text=chat.render(ref.model.main,false,turn?&end:nullptr);
-        auto ids=tokenizer.encode(text,true);
+        auto prompt=chat.render(ref.model.main,false,turn?&end:nullptr);
+        auto ids=encode(prompt);
         ReuseCheck reuse;
         if(trace || keep_tools) {
             reuse.warm=warm;
             reuse.synced=!ref.mid_step && (!spec || spec->draft.position==ref.history.size());
-            if(trace) reuse.inspect(tokenizer,ref.history,ids,text);
+            if(trace) reuse.inspect(tokenizer,ref.history,ids,prompt.text);
         }
         if(!limit || ids.empty() || limit>Reference::context+1)
             throw BadRequest("Prompt and completion exceed model context");
@@ -483,10 +484,10 @@ public:
                 reuse.turn=mismatch?mismatch:"match";
             }
             if(keep_tools && end.offset && reuse.synced)
-                reuse.extended=turn->extend(chat,tokenizer,ref.history,eos,View(text).substr(end.offset),room,ids);
+                reuse.extended=turn->extend(chat,tokenizer,ref.history,eos,prompt.from(end.offset),room,ids);
         }
         if(ids.size()>room) throw BadRequest("Prompt and completion exceed model context");
-        auto system=tokenizer.encode(chat.render(ref.model.main,true),true);
+        auto system=encode(chat.render(ref.model.main,true));
         size_t n=system.size();
         if(n>=ids.size() || !std::ranges::equal(system,std::span(ids).first(n))) n=0;
         // The disk path is for a leading system block followed by a
