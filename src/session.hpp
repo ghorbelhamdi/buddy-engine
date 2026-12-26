@@ -477,7 +477,10 @@ public:
         }
         if(!limit || ids.empty() || limit>Reference::context+1)
             throw BadRequest("Prompt and completion exceed model context");
-        const size_t room=Reference::context+1-limit;
+        // A client asks for more than most answers need. The answer gets what the context has left, and a request is
+        // refused only when that is less than a short answer.
+        constexpr size_t least=1024;
+        const size_t room=Reference::context+1-std::min(limit,least);
         if(warm && turn) {
             if(trace) {
                 auto mismatch=turn->compare(chat);
@@ -486,7 +489,9 @@ public:
             if(keep_tools && end.offset && reuse.synced)
                 reuse.extended=turn->extend(chat,tokenizer,ref.history,eos,prompt.from(end.offset),room,ids);
         }
-        if(ids.size()>room) throw BadRequest("Prompt and completion exceed model context");
+        if(ids.size()>room) throw BadRequest("Prompt and completion exceed model context ("+
+            std::to_string(ids.size())+" of "+std::to_string(Reference::context)+" tokens used)");
+        limit=std::min(limit,Reference::context+1-ids.size());
         auto system=encode(chat.render(ref.model.main,true));
         size_t n=system.size();
         if(n>=ids.size() || !std::ranges::equal(system,std::span(ids).first(n))) n=0;
