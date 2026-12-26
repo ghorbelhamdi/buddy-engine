@@ -93,6 +93,18 @@ def basic():
               b'['*200+b']'*200):
         assert request(b,400)['error']
     assert request(chat('bad',max_tokens=16385),400)['error']
+    # numbers past a type's range, too deep arguments and too large bodies are refused, not wrapped or read
+    for n in (2**63+5,2**64-1,2**64,-2**63,1.5,'5'):
+        assert request(chat('bad',max_tokens=n),400)['error']
+    for name in ('temperature','top_p','top_k','presence_penalty'):
+        assert request(json.dumps(chat('bad',**{name:7})).replace('7','1e999').encode(),400)['error']
+        assert request(chat('bad',**{name:-3}),400)['error']
+    deep={'role':'assistant','tool_calls':[{'function':{'name':'f','arguments':'{"a":'+'['*70+']'*70+'}'}}]}
+    assert request({'messages':[deep]},400)['error']
+    assert request(b'{"messages":[{"role":"user","content":"\xff"}]}',400)['error']
+    conn,r=open_request(b' '*((2<<20)+1))
+    assert r.status==413
+    conn.close()
 
 def tool_turn():
     # A byte vocabulary with one merge, two small placeholder tensors and no inference.
