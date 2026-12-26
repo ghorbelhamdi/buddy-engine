@@ -164,7 +164,7 @@ struct Speculator {
     }
     // The draft head's guesses after 'last': the first from the target's hidden state, each further one from the draft's
     // own. Leaves the draft at the position after 'last'.
-    std::vector<uint32_t> guesses(uint32_t last,size_t most) {
+    std::vector<uint32_t> guesses(uint32_t last,[[maybe_unused]] size_t most) {
         std::vector<uint32_t> out;
         auto scores=draft.predict(last,previous);
         out.push_back(greedy(scores));

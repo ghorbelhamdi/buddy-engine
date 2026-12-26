@@ -210,16 +210,16 @@ struct SparseKeys {
         return selected;
     }
 };
-#ifdef BUDDY_VULKAN
-class GpuLayers;
-// Ordinary batches still fit the eight-column expert path, including a chunk tail.
-inline constexpr size_t gpu_batch=8;
 // A writing step reads the last token and up to verify_columns-1 drafts. BUDDY_DRAFTS: how many at most (1 to 3).
 inline constexpr size_t verify_columns=4;
 inline size_t drafts_max() {
     static const size_t n=[] {const char* v=getenv("BUDDY_DRAFTS"); return v?std::clamp<size_t>(size_t(std::atoi(v)),1,verify_columns-1):verify_columns-1;}();
     return n;
 }
+#ifdef BUDDY_VULKAN
+class GpuLayers;
+// Ordinary batches still fit the eight-column expert path, including a chunk tail.
+inline constexpr size_t gpu_batch=8;
 inline const bool draft_group=[] {
     const char* v=std::getenv("BUDDY_DRAFT_GROUP");
     return v && View(v)=="8";
