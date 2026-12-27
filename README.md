@@ -3,28 +3,29 @@
 Runs **Qwen4-35B-A3B on an Android phone**, offline. It is the engine behind Qwen4 in
 [Buddy](https://github.com/ghorbelhamdi/buddy-android), an open-source app whose AI agents use your phone for you.
 
-The model's files are 31 GB. The engine keeps about 6 GB of it in memory and reads the rest from storage when a token
+The model's files are 31 GB. The engine keeps 6 to 7 GB of it in memory and reads the rest from storage when a token
 needs it:
 
 - **The dense layers run on the GPU** (Vulkan compute): attention, the recurrent layers, the output head.
 - **The experts come from storage.** Each layer has 256 and a token uses 8. The ones used most stay in a cache that the
   GPU reads directly; the others are read when the router picks them.
 - **Prompts are read a layer at a time**, up to 1,024 tokens together, so an expert is read once for all of them.
-- **Two tokens a step.** The model's own draft head guesses the next token and the model checks it in the same pass.
-  Only tokens the model would have written itself are kept.
+- **Up to four tokens a step.** The model's own draft head guesses one to three tokens ahead and the model checks them
+  in the same pass. Only tokens the model would have written itself are kept.
 - **It watches the phone's temperature**, slows down and pauses to cool, then carries on.
 
 Written from scratch in C++20, with no runtime dependency beyond the system's. Apache-2.0.
 
 ## Speed
 
-On a Snapdragon 8 Gen 3 phone with 16 GB of memory and a 3 GB expert cache, starting cool:
+On a Snapdragon 8 Gen 3 phone with 16 GB of memory, starting cool, the way Buddy 3.1.0 runs it (a 3 to 4 GB
+expert cache and the prompt switches [below](#options)):
 
 | | |
 |---|---|
-| Reading a 1,900-token prompt | about 46 s, some 41 tokens/s |
-| Writing | 7 to 10 tokens/s |
-| Memory | about 6 GB |
+| Reading | about 55 tokens/s over a whole prompt, up to 83 at its peak |
+| Writing | about 9 to 13 tokens/s, depending on the text |
+| Memory | 6 to 7 GB |
 
 A warm phone is slower. **This is the only phone it has been tested on.** If you try another, please open an issue with
 the phone, its chip and memory, and what the engine printed.
