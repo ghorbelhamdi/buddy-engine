@@ -255,6 +255,8 @@ int main(int argc, char** argv) try {
                                           <<" decode_tps="<<(produced-1)/decode_seconds<<'\n';
         if(timings && spec) std::cerr<<"mtp_steps="<<spec->steps<<" mtp_proposed="<<spec->proposed<<" accepted="<<spec->accepted
                                      <<" draft_seconds="<<spec->draft_seconds<<" verify_seconds="<<spec->verify_seconds<<'\n';
+        if(timings && spec && spec->looking) std::cerr<<"lookup_steps="<<spec->lookup_steps<<" lookup_proposed="<<spec->lookup_proposed
+                                                      <<" lookup_accepted="<<spec->lookup_accepted<<'\n';
     } else if(cmd=="batch") {
         Reference ref(m,cache.get());
         ref.npu=npu.get();

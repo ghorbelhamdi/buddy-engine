@@ -118,6 +118,7 @@ only, needs the module from `dsp/build.sh`).
 | `BUDDY_ATTN_VEC=1` | Read four query floats together in GPU prompt attention. Works with 8 and 32 columns. |
 | `BUDDY_PROMPT_CPU=1` | Reuse the chunk's rotary tables and expert inputs. |
 | `BUDDY_DRAFT_GROUP=8` | With GPU layers and MTP, submit eight prompt observations together in order. |
+| `BUDDY_LOOKUP=1` | With `--mtp`: when the last tokens already stand earlier in the prompt or the answer, propose what followed them there instead of asking the draft block. Same text, for copied code, tool calls and quotes. |
 | `BUDDY_Q5_PAIRS=1` | With `BUDDY_PROMPT_TILE=32`, store even and odd Q5_K groups separately in shared memory. |
 | `BUDDY_TIMINGS_LOG=FILE` | Append prompt timings, prefix comparisons and writing intervals of about 3 s. Prompt CPU fields sum to prompt wall time less GPU fence waits. Writing times can overlap. |
 | `BUDDY_WRITE_WINDOW=8` | Show writing speed over about 8 s instead of 2 s in the status file. Only affects the display. |

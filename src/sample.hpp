@@ -80,4 +80,19 @@ private:
     std::vector<std::pair<float,uint32_t>> cand;
     std::vector<double> probs;
 };
+// The model's own choices beside a step's drafts. scores[i]: the model's after the last token and the first i drafts.
+// Each token is drawn from its scores as if there were no drafts; a draft is kept when it is the very token drawn, and
+// only then are the next scores the right ones to draw from. So a draft of probability p is kept with probability p, a
+// miss gives one of the other tokens in proportion, and the text has the model's distribution (and, with the same random
+// numbers, is the same text) wherever the drafts come from. They must not depend on draws still to come.
+// Adds the drawn tokens to 'out', none after 'stop'. Returns the drafts kept, one less than the tokens added.
+template<class Scores>
+size_t choose(Sampler& sampler,const Scores& scores,std::span<const uint32_t> drafts,uint32_t stop,std::vector<uint32_t>& out) {
+    size_t kept=0;
+    for(;;) {
+        out.push_back(sampler.pick(scores[kept]));
+        if(kept==drafts.size() || out.back()!=drafts[kept] || out.back()==stop) return kept;
+        ++kept;
+    }
+}
 }

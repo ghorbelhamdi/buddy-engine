@@ -2,6 +2,7 @@
 #pragma once
 #include "forward.hpp"
 #include "sample.hpp"
+#include "lookup.hpp"
 #include <functional>
 #include <chrono>
 #include <cmath>
@@ -85,6 +86,11 @@ struct Speculator {
     Vec previous=Vec(8192);
     size_t proposed=0,accepted=0,steps=0;
     double draft_seconds=0,verify_seconds=0;
+    // BUDDY_LOOKUP=1: lookup drafts where there are any, else the draft block's. (The counters above include them.)
+    const bool looking=[] {const char* v=getenv("BUDDY_LOOKUP"); return v && View(v)=="1";}();
+    Lookup lookup;
+    bool missed=false;   // the last step's lookup drafts were not all right
+    size_t lookup_steps=0,lookup_proposed=0,lookup_accepted=0;
     explicit Speculator(Reference& ref):target(ref),draft(ref.model) {
         require(target.history.empty(),"draft needs prompt history");
         draft.layer.parallel_experts=target.parallel_experts;
@@ -146,6 +152,7 @@ struct Speculator {
         }
     }
     uint32_t start(std::span<const uint32_t> tokens,Sampler& sampler) {
+        missed=false;
         auto scores=prefill(tokens,true);
         return sampler.pick(scores);
     }
@@ -192,6 +199,17 @@ struct Speculator {
 #endif
         return out;
     }
+    // The lookup's drafts after 'last', the embeddings of all of them begun. None without a match or right after a miss.
+    std::vector<uint32_t> copies(uint32_t last,size_t most,uint32_t stop) {
+        if(!looking || missed) return {};
+        lookup.follow(target.history,last);
+        auto out=lookup.propose(most,stop);
+        std::vector<uint32_t> before(target.history.end()-ptrdiff_t(std::min<size_t>(target.history.size(),2)),target.history.end());
+        before.push_back(last);
+        target.ple_ahead(last,target.history);
+        for(auto id:out) {target.ple_ahead(id,before); before.push_back(id);}
+        return out;
+    }
     // 'last' is already emitted, but not yet part of the target KV. Only
     // target choices are returned. The draft can never supply an unchecked ID: the target draws its own token (sampler)
     // and the draft's guess only says whether the target's scores for the token after it are the ones to draw from.
@@ -206,7 +224,11 @@ struct Speculator {
         if(target.layers && target.history.size()+verify_columns<=Reference::gpu_positions) room=std::min(drafts_max(),most-1);
 #endif
         target.ple_ahead(last,target.history);
-        const auto drafts=guesses(last,room);
+        auto drafts=copies(last,room,stop);
+        const bool copied=!drafts.empty();
+        // The draft block keeps keys of every token: of 'last' too when it isn't asked what follows it.
+        if(copied) draft.observe(last,previous);
+        else drafts=guesses(last,room);
         auto t1=std::chrono::steady_clock::now();
         std::vector<uint32_t> step{last};
         step.insert(step.end(),drafts.begin(),drafts.end());
@@ -216,14 +238,12 @@ struct Speculator {
         draft_seconds+=std::chrono::duration<double>(t1-t0).count();
         verify_seconds+=std::chrono::duration<double>(t2-t1).count();
         std::vector<uint32_t> out;
-        size_t kept=0;
-        for(;;) {
-            out.push_back(sampler.pick(scores[kept]));
-            if(kept==drafts.size() || out.back()!=drafts[kept] || out.back()==stop) break;
-            ++kept;
-        }
+        const size_t kept=choose(sampler,scores,drafts,stop,out);
         verify.finish(target,kept,drafts.size());
         proposed+=drafts.size(); accepted+=kept; ++steps;
+        missed=copied && kept<drafts.size();
+        if(copied) {lookup_proposed+=drafts.size(); lookup_accepted+=kept; ++lookup_steps;}
+        if(looking && out.back()!=stop) copies(out.back(),room,stop);   // (the next step's embeddings begin while the draft block catches up)
         auto t3=std::chrono::steady_clock::now();
         for(size_t i=0;i<kept;i++) draft.observe(drafts[i],hidden[i]);
         draft_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t3).count();

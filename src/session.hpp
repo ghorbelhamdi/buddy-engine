@@ -45,7 +45,7 @@ struct Timing {
     ~Timing() {ref.prompt_times=nullptr;}
 
     struct Counters {
-        size_t proposed=0,accepted=0;
+        size_t proposed=0,accepted=0,lookup_steps=0,lookup_proposed=0,lookup_accepted=0;
         uint64_t hits=0,misses=0;
         double readers=0,gpu_wait=0,draft=0,verify=0;
     };
@@ -53,6 +53,7 @@ struct Timing {
         Counters c;
         if(spec) {
             c.proposed=spec->proposed; c.accepted=spec->accepted;
+            c.lookup_steps=spec->lookup_steps; c.lookup_proposed=spec->lookup_proposed; c.lookup_accepted=spec->lookup_accepted;
             c.draft=spec->draft_seconds; c.verify=spec->verify_seconds;
         }
         if(ref.cache) {
@@ -90,7 +91,10 @@ struct Timing {
            <<" skin_c="<<(ref.scheduler?ref.scheduler->skin_c():NAN)
            <<" hits="<<c.hits-previous.hits<<" misses="<<c.misses-previous.misses
            <<" reader_wait="<<c.readers-previous.readers<<" gpu_wait="<<c.gpu_wait-previous.gpu_wait
-           <<" draft_s="<<c.draft-previous.draft<<" verify_s="<<c.verify-previous.verify<<" final="<<int(final)<<'\n';
+           <<" draft_s="<<c.draft-previous.draft<<" verify_s="<<c.verify-previous.verify<<" final="<<int(final);
+        if(spec && spec->looking) out<<" lookup_steps="<<c.lookup_steps-previous.lookup_steps<<" lookup_proposed="<<c.lookup_proposed-previous.lookup_proposed
+                                     <<" lookup_accepted="<<c.lookup_accepted-previous.lookup_accepted;
+        out<<'\n';
         previous=c; changes=0; written=produced; elapsed=seconds;
     }
     void prompt(size_t total,const ReuseCheck& reuse,std::chrono::steady_clock::time_point start) {
