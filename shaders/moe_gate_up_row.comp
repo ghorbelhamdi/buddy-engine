@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+// As moe_gate_up_one (same bindings, table and push constants) for any row layout of moe_layout.glsl. PAIR: the variant
+// for a slot with a partner, which computes both columns of the same expert. One shader for both cases was slower.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Tb { uvec2 T[]; };
+layout(set=0,binding=1,std430) readonly buffer Unused { uint U[]; };
+layout(set=0,binding=2,std430) readonly buffer Xb { uint X[]; };
+layout(set=0,binding=3,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=4,std430) readonly buffer XSUMb { int XSUM[]; };
+layout(set=0,binding=5,std430) writeonly buffer Hb { float H[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint slot; uint partner; } p;
+layout(set=0,binding=6,std430) readonly buffer Wb { uint W[]; };
+#ifndef LPR
+#define LPR 4u   // lanes per row (8, 4, 2 or 1)
+#endif
+#include "moe_layout.glsl"
+#ifdef PAIR
+shared uint sx[1024];
+#else
+shared uint sx[512];
+#endif
+#ifdef PAIR
+shared vec4 red[64];   // gate, up, and the partner's
+#else
+shared vec2 red[64];
+#endif
+const uint BLOCKS = 32u;   // 2048 / 64
+#if !defined(PAIR) || PLAIN_CODES
+int dots(uint row, uint blocks, uint b, uint x1) {
+    int d = 0;
+#define TAKE(j, w) d += dotPacked4x8EXT(int(w), int(sx[x1 + (j)]));
+#include "moe_layout_block.glsl"
+#undef TAKE
+    return d;
+}
+#endif
+#ifdef PAIR
+ivec2 dots2(uint row, uint blocks, uint b, uint x1) {
+#if PLAIN_CODES
+    return ivec2(dots(row, blocks, b, x1), dots(row, blocks, b, 512u + x1));   // (measured: faster than one pass for both)
+#else
+    int d = 0, e2 = 0;
+#define TAKE(j, w) { int word = int(w); d += dotPacked4x8EXT(word, int(sx[x1 + (j)])); e2 += dotPacked4x8EXT(word, int(sx[512u + x1 + (j)])); }
+#include "moe_layout_block.glsl"
+#undef TAKE
+    return ivec2(d, e2);
+#endif
+}
+#endif
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = p.slot;
+    uint col = T[slot * 4u + 3u].x;
+    if ((col & 0x80000000u) != 0u) return;
+    for (uint i = lane; i < BLOCKS * 16u; i += 64u) sx[i] = X[col * BLOCKS * 16u + i];
+#ifdef PAIR
+    uint col2 = T[p.partner * 4u + 3u].x & 0x7FFFFFFFu;
+    for (uint i = lane; i < BLOCKS * 16u; i += 64u) sx[512u + i] = X[col2 * BLOCKS * 16u + i];
+#endif
+    barrier();
+    uint row = gl_WorkGroupID.x * (64u / LPR) + lane / LPR, l = lane % LPR;
+    uint gb = T[slot * 4u].y + row * row_words(BLOCKS), ub = T[slot * 4u + 1u].y + row * row_words(BLOCKS);
+#ifdef PAIR
+    vec4 sum = vec4(0.0);
+    for (uint b = l; b < BLOCKS; b += LPR) {
+        vec2 xs = vec2(XS[col * BLOCKS + b], XS[col2 * BLOCKS + b]);
+        ivec2 xsum = CODE_B * ivec2(XSUM[col * BLOCKS + b], XSUM[col2 * BLOCKS + b]);
+        sum.xz += vec2(CODE_A * dots2(gb, BLOCKS, b, b * 16u) - xsum) * (block_scale(gb, b) * xs);
+        sum.yw += vec2(CODE_A * dots2(ub, BLOCKS, b, b * 16u) - xsum) * (block_scale(ub, b) * xs);
+    }
+#else
+    vec2 sum = vec2(0.0);
+    for (uint b = l; b < BLOCKS; b += LPR) {
+        float xs = XS[col * BLOCKS + b];
+        int xsum = CODE_B * XSUM[col * BLOCKS + b];
+        sum.x += float(CODE_A * dots(gb, BLOCKS, b, b * 16u) - xsum) * (block_scale(gb, b) * xs);
+        sum.y += float(CODE_A * dots(ub, BLOCKS, b, b * 16u) - xsum) * (block_scale(ub, b) * xs);
+    }
+#endif
+    red[lane] = sum;
+    barrier();
+    for (uint step = LPR / 2u; step > 0u; step >>= 1u) { if (l < step) red[lane] += red[lane + step]; barrier(); }
+    if (l == 0u && row < p.rows) {
+        H[slot * p.rows + row] = red[lane].y * (red[lane].x / (1.0 + exp(-red[lane].x)));
+#ifdef PAIR
+        H[p.partner * p.rows + row] = red[lane].w * (red[lane].z / (1.0 + exp(-red[lane].z)));
+#endif
+    }
+}

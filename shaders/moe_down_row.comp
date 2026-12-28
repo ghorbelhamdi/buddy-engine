@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+// As moe_down_one (same bindings, table and push constants), for any row layout of moe_layout.glsl. PAIR as
+// in moe_gate_up_row.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Tb { uvec2 T[]; };
+layout(set=0,binding=1,std430) readonly buffer Unused { uint U[]; };
+layout(set=0,binding=2,std430) readonly buffer HQb { uint HQ[]; };
+layout(set=0,binding=3,std430) readonly buffer HSb { float HS[]; };
+layout(set=0,binding=4,std430) readonly buffer HSUMb { int HSUM[]; };
+layout(set=0,binding=5,std430) readonly buffer Sb { uint S[]; };
+layout(set=0,binding=6,std430) writeonly buffer Pb { float PART[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint slot; uint partner; } p;
+layout(set=0,binding=7,std430) readonly buffer Wb { uint W[]; };
+#ifndef LPR
+#define LPR 2u   // lanes per row (2 or 1)
+#endif
+#include "moe_layout.glsl"
+#ifdef PAIR
+shared vec2 red[64];
+#else
+shared float red[64];
+#endif
+const uint BLOCKS = 8u;   // 512 / 64
+#if !defined(PAIR) || PLAIN_CODES
+int dots(uint row, uint blocks, uint b, uint x1) {
+    int d = 0;
+#define TAKE(j, w) d += dotPacked4x8EXT(int(w), int(HQ[x1 + (j)]));
+#include "moe_layout_block.glsl"
+#undef TAKE
+    return d;
+}
+#endif
+#ifdef PAIR
+ivec2 dots2(uint row, uint blocks, uint b, uint x1, uint x2) {
+#if PLAIN_CODES
+    return ivec2(dots(row, blocks, b, x1), dots(row, blocks, b, x2));   // (measured: faster than one pass for both)
+#else
+    int d = 0, e2 = 0;
+#define TAKE(j, w) { int word = int(w); d += dotPacked4x8EXT(word, int(HQ[x1 + (j)])); e2 += dotPacked4x8EXT(word, int(HQ[x2 + (j)])); }
+#include "moe_layout_block.glsl"
+#undef TAKE
+    return ivec2(d, e2);
+#endif
+}
+#endif
+void main() {
+    uint lane = gl_LocalInvocationID.x, s = p.slot;
+    uint row = gl_WorkGroupID.x * (64u / LPR) + lane / LPR, l = lane % LPR;
+    uint db = T[s * 4u + 2u].y + row * row_words(BLOCKS);
+#ifdef PAIR
+    vec2 sum = vec2(0.0);
+    for (uint b = l; b < BLOCKS; b += LPR) {
+        uint hb = s * BLOCKS + b, hb2 = p.partner * BLOCKS + b;
+        sum += vec2(CODE_A * dots2(db, BLOCKS, b, hb * 16u, hb2 * 16u) - CODE_B * ivec2(HSUM[hb], HSUM[hb2])) * (block_scale(db, b) * vec2(HS[hb], HS[hb2]));
+    }
+#else
+    float sum = 0.0;
+    for (uint b = l; b < BLOCKS; b += LPR) {
+        uint hb = s * BLOCKS + b;
+        sum += float(CODE_A * dots(db, BLOCKS, b, hb * 16u) - CODE_B * HSUM[hb]) * (block_scale(db, b) * HS[hb]);
+    }
+#endif
+    red[lane] = sum;
+    barrier();
+    for (uint step = LPR / 2u; step > 0u; step >>= 1u) { if (l < step) red[lane] += red[lane + step]; barrier(); }
+    if (l == 0u && row < p.rows) {
+#ifdef PAIR
+        PART[s * p.rows + row] = red[lane].x;
+        PART[p.partner * p.rows + row] = red[lane].y;
+#else
+        PART[s * p.rows + row] = red[lane];
+#endif
+    }
+}

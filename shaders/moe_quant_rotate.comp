@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// moe_quant for experts whose down weights are stored for rotated inputs: signs, a 512-point Walsh-Hadamard transform
+// (natural order, three passes of eight) and 1 / sqrt(512), then the same int8 blocks of 64. One workgroup a slot.
+// H is only read: a step with misses runs this twice over the same h.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Hb { float H[]; };
+layout(set=0,binding=1,std430) writeonly buffer HQb { uint HQ[]; };
+layout(set=0,binding=2,std430) writeonly buffer HSb { float HS[]; };
+layout(set=0,binding=3,std430) writeonly buffer HSUMb { int HSUM[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint signs[16]; } p;   // bit i of the signs: h[i] changes sign
+shared float v[512];
+shared float peak[64];
+shared int part[64];
+float a[8];
+void eight() {
+    [[unroll]] for (uint s = 1u; s < 8u; s <<= 1u) [[unroll]] for (uint i = 0u; i < 8u; i++) if ((i & s) == 0u) {
+        float x = a[i], y = a[i + s];
+        a[i] = x + y; a[i + s] = x - y;
+    }
+}
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = gl_WorkGroupID.x;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint n = lane + 64u * i;
+        a[i] = uintBitsToFloat(floatBitsToUint(H[slot * p.rows + n]) ^ (((p.signs[n / 32u] >> (n & 31u)) & 1u) << 31u));
+    }
+    eight();
+    [[unroll]] for (uint i = 0u; i < 8u; i++) v[lane + 64u * i] = a[i];
+    barrier();
+    uint base = (lane & 7u) | ((lane & 56u) << 3u);
+    [[unroll]] for (uint i = 0u; i < 8u; i++) a[i] = v[base + 8u * i];
+    eight();
+    [[unroll]] for (uint i = 0u; i < 8u; i++) v[base + 8u * i] = a[i];
+    barrier();
+    float m = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) a[i] = v[8u * lane + i];
+    eight();
+    [[unroll]] for (uint i = 0u; i < 8u; i++) m = max(m, abs(a[i]));
+    peak[lane] = m;   // lanes 8b .. 8b + 7 hold block b
+    barrier();
+    uint b = lane / 8u;
+    float top = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) top = max(top, peak[b * 8u + i]);
+    float scale = top / 127.0;
+    uint w0 = 0u, w1 = 0u;
+    int sum = 0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        int q = scale > 0.0 ? int(clamp(sign(a[i]) * floor(abs(a[i]) / scale + 0.5), -127.0, 127.0)) : 0;
+        sum += q;
+        if (i < 4u) w0 |= (uint(q) & 255u) << (8u * i); else w1 |= (uint(q) & 255u) << (8u * (i - 4u));
+    }
+    HQ[slot * p.blocks * 16u + lane * 2u] = w0;
+    HQ[slot * p.blocks * 16u + lane * 2u + 1u] = w1;
+    part[lane] = sum;
+    barrier();
+    if ((lane & 7u) == 0u) {
+        int t = 0;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) t += part[lane + i];
+        HS[slot * p.blocks + b] = scale * 0.044194173824159216;
+        HSUM[slot * p.blocks + b] = t;
+    }
+}
