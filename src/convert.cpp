@@ -8,6 +8,11 @@
 #include <set>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#if defined(__linux__) && __has_include(<linux/f2fs.h>)
+#include <linux/types.h>
+#include <linux/f2fs.h>
+#include <sys/ioctl.h>
+#endif
 
 using namespace buddy;
 
@@ -16,6 +21,7 @@ using namespace buddy;
 class OutputFile {
     std::string tmp, dest;
     int fd;
+    bool reserved=false;
 public:
     size_t pos=0;
     explicit OutputFile(const char* path):tmp(std::string(path)+".XXXXXX"),dest(path) {
@@ -29,6 +35,22 @@ public:
     void space(size_t need) {
         struct statvfs st{};
         require(!fstatvfs(fd,&st) && need<=mul(st.f_bavail,st.f_frsize),"insufficient free space");
+        if(pos==0) reserve(need);
+    }
+    // Reserve whole free regions of the storage up front, where the file system can (F2FS: a pinned file). On a nearly
+    // full phone a file written as it comes lands in small gaps, and random reads of its experts took up to twice as
+    // long. Without this the file is only slower to read, so a refusal is not an error.
+    void reserve(size_t need) {
+#ifdef F2FS_IOC_SET_PIN_FILE
+        __u32 on=1;
+        if(ioctl(fd,F2FS_IOC_SET_PIN_FILE,&on)!=0) return;
+        if(fallocate(fd,0,0,off_t(need))==0) {reserved=true; return;}
+        on=0;
+        (void)ioctl(fd,F2FS_IOC_SET_PIN_FILE,&on);
+        (void)ftruncate(fd,off_t(pos));
+#else
+        (void)need;
+#endif
     }
     void bytes(const void* ptr,size_t n) {
         auto src=static_cast<const uint8_t*>(ptr);
@@ -51,6 +73,7 @@ public:
     }
     const char* path() const {return tmp.c_str();}
     void finish() {
+        require(!reserved || ftruncate(fd,off_t(pos))==0,"cannot set the output's size");
         require(fsync(fd)==0,"cannot flush output");
         // RENAME_NOREPLACE. Hard links may be emulated using symlinks in PRoot.
         require(syscall(SYS_renameat2,AT_FDCWD,tmp.c_str(),AT_FDCWD,dest.c_str(),1u)==0,
