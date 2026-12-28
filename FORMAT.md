@@ -165,6 +165,21 @@ requires restarting that shard. Validate source provenance independently.
 This procedure has been tested on small generated data including a gap
 larger than the header buffer. Full Q8_0/BF16 conversion is pending.
 
+## A finetune that changed few tensors
+
+Many finetunes leave most tensors as they were. Compare first: when the routed experts are the same, the overlay stays,
+and only the changed tensors have to be downloaded.
+
+```sh
+python3 -I tools/assemble_shard.py "$FIRST" plan.json tuned-00001-of-00002.gguf
+build/buddy-engine --overlay experts.bme tuned-00001-of-00002.gguf "$SECOND" inspect
+```
+
+The plan (format at the top of the script) names the remote file, type and offset of each changed tensor. The rest is
+copied from `$FIRST`, and so is the metadata, because an overlay is checked against it. The routed experts stay holes of
+a sparse file, under a type the engine cannot multiply: without an overlay it stops with "row format unsupported".
+Copy such a file with a tool that keeps holes. With `--gpu-layers` the changed matrices must be Q8_0, Q4_K or Q5_K.
+
 ## Paired quality runs
 
 ```sh
