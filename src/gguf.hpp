@@ -114,21 +114,67 @@ struct Value {
 
 inline constexpr uint32_t bme_magic = 0x31454d42; // "BME1"
 inline constexpr uint32_t block2 = 0x10002, block4 = 0x10004;
+// Smaller routed experts (FORMAT.md): the same 2-bit codes under one-byte scales, and base-3 and base-5 weights.
+inline constexpr uint32_t plane2 = 0x10012, trit = 0x10013, five = 0x10015;
+inline constexpr uint32_t bank = 0x10020;           // each expert has an encoding of its own, listed in the first page
+inline constexpr uint32_t rotated_inputs = 0x100;   // with trit and five: the weights are stored for rotated inputs
 inline constexpr size_t bme_align = 4096;
+struct BankRecord { uint64_t offset; uint32_t type, bytes; };   // offset from the tensor's first byte
+static_assert(sizeof(BankRecord)==16);
 
 struct Tensor {
     View name;
     std::array<size_t,4> dim{1,1,1,1};
     uint32_t rank, type;
-    size_t offset, stride, rows;
+    size_t offset, stride, rows, bytes;   // (a bank has no stride: see expert())
     Bytes data;
     const Mapping* file=nullptr;
     Bytes row(size_t i) const {
-        require(i<rows, "row outside tensor");
+        require(i<rows && type!=bank, "row outside tensor");
         return data.subspan(i*stride,stride);
     }
-    bool packed() const { return type==block2 || type==block4; }
-    explicit Tensor(Cursor& c,bool native=false) {
+    uint32_t encoding() const { return type>=0x10000 ? type&~rotated_inputs : type; }
+    bool rotated() const { return type>=0x10000 && (type&rotated_inputs); }
+    bool packed() const {
+        const auto e=encoding();
+        return e==trit || e==five || (!rotated() && (e==block2 || e==block4 || e==plane2));
+    }
+    // One expert's matrix, with its own encoding. Tensors of rank 1 and 2 are a single expert.
+    Tensor expert(size_t id) const {
+        require(id<dim[2] && dim[3]==1,"expert outside tensor");
+        Tensor e=*this;
+        e.dim[2]=1;
+        if(type==bank) {
+            BankRecord r;
+            std::memcpy(&r,data.subspan(id*sizeof(r),sizeof(r)).data(),sizeof(r));
+            e.type=r.type;
+            e.layout();
+            e.data=data.subspan(r.offset,r.bytes);
+        } else {
+            e.layout();
+            e.data=data.subspan(id*e.bytes,e.bytes);
+        }
+        return e;
+    }
+    // Every record of a bank, before anything is read through it.
+    void check_bank() const {
+        require(rank==3 && dim[2]<=bme_align/sizeof(BankRecord) && data.size()>=bme_align,"bad expert bank");
+        size_t end=bme_align;
+        for(size_t id=0;id<dim[2];id++) {
+            BankRecord r;
+            std::memcpy(&r,data.data()+id*sizeof(r),sizeof(r));
+            Tensor e=*this;
+            e.type=r.type;
+            e.dim[2]=1;
+            require(e.packed(),"unknown encoding in an expert bank");
+            e.layout();
+            require(r.offset%bme_align==0 && r.offset>=end && r.offset<=data.size() && r.bytes==e.bytes
+                    && r.bytes<=data.size()-r.offset,"bad record in an expert bank");
+            end=r.offset+r.bytes;
+        }
+    }
+    // foreign: the converter's view of a GGUF file with encodings only it reads (or skips).
+    explicit Tensor(Cursor& c,bool native=false,bool foreign=false) {
         size_t size=0;
         if(native) {
             type=c.get<uint32_t>();
@@ -151,16 +197,30 @@ struct Tensor {
         } else {
             type=c.get<uint32_t>();
             offset=c.get<uint64_t>();
-            require(!packed(),"BME encoding inside GGUF");
+            require(type<0x10000,"BME encoding inside GGUF");
         }
-        layout();
-        if(native) require(size==mul(stride,rows),"incorrect BME byte count");
+        layout(foreign);
+        if(type==bank) bytes=size;
+        if(native) require(size==bytes,"incorrect BME byte count");
     }
-    void layout() {
+    void layout(bool foreign=false) {
         rows=mul(mul(dim[1],dim[2]),dim[3]);
+        stride=bytes=0;
+        if(type==bank) return;
         if(packed()) {
-            require(dim[0]%64==0,"packed width must be a multiple of 64");
-            stride=mul(dim[0]/64,type==block2?20:36);
+            // weights a block, and its bytes
+            auto [block,width]=[&]() -> std::pair<size_t,size_t> {
+                switch(encoding()) {
+                    case block2: return {64,20};
+                    case block4: return {64,36};
+                    case plane2: return {256,68};   // (whole words: four blocks of 64 with their scales)
+                    case trit: return {512,108};
+                    default: return {128,40};
+                }
+            }();
+            require(dim[0]%block==0,"packed width is not whole blocks");
+            stride=mul(dim[0]/block,width);
+            bytes=mul(stride,rows);
             return;
         }
         // GGML storage layout, elements per block and bytes per block.
@@ -170,10 +230,21 @@ struct Tensor {
             {256,66},{256,74},{256,98},{256,50},{32,18},{256,110},{256,82},
             {256,136},{1,1},{1,2},{1,4},{1,8},{1,8},{256,56},{1,2}
         };
+        if(foreign && type>=std::size(layouts)) {
+            // ternary and five-level stacks; anything else is not looked at
+            if(type==67 || type==64) {
+                const size_t block=type==67?512:128;
+                require(dim[0]%block==0,"bad quantized row");
+                stride=mul(dim[0]/block,type==67?108:40);
+                bytes=mul(stride,rows);
+            }
+            return;
+        }
         require(type<std::size(layouts),"unknown tensor type");
         auto [block,width]=layouts[type];
         require(block && dim[0]%block==0,"bad quantized row");
         stride=mul(dim[0]/block,width);
+        bytes=mul(stride,rows);
     }
 };
 
@@ -183,7 +254,7 @@ struct Directory {
     Bytes raw_meta;
     bool native=false, overlay=false;
     size_t payload=0;
-    void parse(Bytes bytes,bool header_only=false) {
+    void parse(Bytes bytes,bool header_only=false,bool foreign=false) {
         Cursor c{bytes};
         auto magic=c.get<uint32_t>();
         native=magic==bme_magic;
@@ -204,7 +275,7 @@ struct Directory {
         raw_meta=before.first(before.size()-c.rest.size());
         require(!native || raw_meta.size()==metadata_size,"bad BME metadata size");
         tensors.reserve(nt);
-        for(size_t i=0;i<nt;++i) tensors.emplace_back(c,native);
+        for(size_t i=0;i<nt;++i) tensors.emplace_back(c,native,foreign);
         size_t align=meta.count("general.alignment") ? meta.at("general.alignment").number() : 32;
         if(native) align=bme_align;
         require(std::has_single_bit(align) && align<=65536,"invalid alignment");
@@ -214,12 +285,13 @@ struct Directory {
         std::sort(tensors.begin(),tensors.end(),[](auto& a,auto& b){return a.offset<b.offset;});
         size_t end=0;
         for(auto& t:tensors) {
-            auto size=mul(t.rows,t.stride);
+            auto size=t.bytes;
             require(t.offset%align==0 && t.offset>=end && t.offset<=SIZE_MAX-payload
                     && size<=SIZE_MAX-payload-t.offset,"invalid tensor extent");
             if(!header_only) {
                 require(t.offset<=c.rest.size() && size<=c.rest.size()-t.offset,"truncated tensor");
                 t.data=c.rest.subspan(t.offset,size);
+                if(t.type==bank) t.check_bank();
             }
             end=t.offset+size;
         }
@@ -228,8 +300,8 @@ struct Directory {
 
 struct Shard : Directory {
     Mapping file;
-    explicit Shard(const char* path):file(path) {
-        parse(file.bytes);
+    explicit Shard(const char* path,bool foreign=false):file(path) {
+        parse(file.bytes,false,foreign);
         for(auto& tensor:tensors) tensor.file=&file;
     }
 };
@@ -239,6 +311,7 @@ struct Model {
     std::vector<std::unique_ptr<Shard>> shards;
     std::map<View,const Tensor*> index;
     std::unique_ptr<Shard> overrides;
+    std::map<size_t,std::span<const int8_t>> signs;   // of the input rotation, by width
     Model(const char* first,const char* second,const char* overlay=nullptr)
         :Model(std::vector<const char*>{first,second},overlay) {}
     explicit Model(const std::vector<const char*>& paths,const char* overlay=nullptr)
@@ -257,7 +330,10 @@ struct Model {
                     && s.meta.at("split.count").number()==paths.size()
                     && s.meta.at("split.tensors.count").number()==count,"inconsistent shards");
             }
-            for(auto& t:s.tensors) require(index.emplace(t.name,&t).second,"duplicate tensor");
+            for(auto& t:s.tensors) {
+                require(t.type!=bank && !t.rotated(),"expert encoding outside an overlay");
+                require(index.emplace(t.name,&t).second,"duplicate tensor");
+            }
         }
         require(index.contains("per_layer_token_embd.weight"),"missing PLE table");
         require(at("token_embd.weight").dim[1]==main.meta.at("tokenizer.ggml.tokens").count,
@@ -266,12 +342,26 @@ struct Model {
             overrides=std::make_unique<Shard>(overlay);
             auto& o=*overrides;
             require(o.overlay && std::ranges::equal(o.raw_meta, main.raw_meta),"mismatched overlay metadata");
+            std::vector<size_t> widths;   // that need their signs
             for(auto& t:o.tensors) {
+                if(t.name.starts_with("rotation.signs.")) {
+                    require(t.rank==1 && t.type==24 && t.dim[0]%512==0 && t.name==sign_name(t.dim[0]),"bad rotation signs");
+                    std::span<const int8_t> v(reinterpret_cast<const int8_t*>(t.data.data()),t.data.size());
+                    require(std::ranges::all_of(v,[](int8_t s) {return s==1 || s==-1;}),"bad rotation signs");
+                    require(signs.emplace(t.dim[0],v).second,"duplicate tensor");
+                    continue;
+                }
+                require(index.contains(t.name),"overlay tensor missing in the model");
                 auto& base=index.at(t.name);
-                require(t.packed() && !base->packed() && t.rank==base->rank && t.dim==base->dim,
+                require((t.packed() || t.type==bank) && base->type<0x10000 && t.rank==base->rank && t.dim==base->dim,
                         "bad overlay tensor");
+                bool turned=t.rotated();
+                if(t.type==bank) for(size_t i=0;i<t.dim[2];i++) turned|=t.expert(i).rotated();
+                require((!turned && t.type!=bank) || routed_expert(t.name),"expert encoding on another tensor");
+                if(turned) widths.push_back(t.dim[0]);
                 base=&t;
             }
+            for(auto w:widths) require(signs.contains(w),"missing rotation signs");
         }
         if(const char* v=std::getenv("BUDDY_PIN_CORE"); v && *v=='1') {
             pin_core();
@@ -279,6 +369,13 @@ struct Model {
         }
     }
     const Tensor& at(View k) const { return *index.at(k); }
+    static std::string sign_name(size_t width) { return "rotation.signs."+std::to_string(width)+".weight"; }
+    // The experts a router chooses from: layers 0 to 39. (The draft block after them always takes plain inputs.)
+    static bool routed_expert(View n) {
+        for(int layer=0;layer<40;layer++) for(auto part:{"gate","up","down"})
+            if(n=="blk."+std::to_string(layer)+".ffn_"+part+"_exps.weight") return true;
+        return false;
+    }
 
     // BUDDY_PIN_CORE=1: copy every tensor read in full on each token (all but the routed experts and the two
     // row-gathered embedding tables) into memory owned by the engine, and drop those file pages from the page

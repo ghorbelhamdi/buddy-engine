@@ -121,18 +121,27 @@ class ExpertCache {
     bool stopped=false;
     std::deque<int> queue;
     std::vector<std::thread> readers;
-    static size_t expert_bytes(const Tensor& t) {
+public:
+    // Where one matrix of an expert is, and how it is coded: experts of one layer may differ.
+    struct Ref {
+        const Tensor* tensor=nullptr;
+        size_t offset=0,bytes=0;   // in the tensor's file
+        uint32_t type=0;
+        size_t padded() const {return align(offset%page+bytes);}
+    };
+    // part: 0 gate, 1 up, 2 down
+    const Ref& ref(int layer,int part,int id) const {return refs.at(size_t(layer)*256+size_t(id))[size_t(part)];}
+private:
+    std::vector<std::array<Ref,3>> refs;   // by key, filled once
+    static Ref locate(const Tensor& t,int id) {
         require(t.file && t.rank==3 && t.dim[2]==256,"invalid routed expert bank");
-        return mul(t.dim[1],t.stride);
+        const auto e=t.expert(size_t(id));
+        require(e.bytes<=64u<<20,"expert matrix too large");
+        return {&t,size_t(e.data.data()-t.file->bytes.data()),e.bytes,e.type};
     }
-
-    static size_t padded_bytes(const Tensor& t,int id) {
-        const size_t n=expert_bytes(t),off=size_t(t.data.data()-t.file->bytes.data())+size_t(id)*n;
-        return align(off%page+n);
-    }
-    Tensor transfer(const Tensor& t,int id,uint8_t*& dst,size_t& read_bytes,size_t& direct_read) const {
-        const size_t n=expert_bytes(t);
-        const size_t off=size_t(t.data.data()-t.file->bytes.data())+size_t(id)*n;
+    Tensor transfer(const Ref& r,uint8_t* dst,size_t& read_bytes,size_t& direct_read) const {
+        const Tensor& t=*r.tensor;
+        const size_t n=r.bytes,off=r.offset;
         const size_t prefix=off%page, padded=align(prefix+n);
         require(off<=t.file->bytes.size() && n<=t.file->bytes.size()-off,
                 "expert range exceeds file");
@@ -156,22 +165,21 @@ class ExpertCache {
             }
         }
         Tensor view=t;
+        view.type=r.type;
+        view.dim[2]=1;
+        view.layout();
         view.data={dst+prefix,n};
-        view.rows=t.dim[1]; view.dim[2]=1;
         view.file=nullptr;
         read_bytes+=n;
-        dst+=padded;
         return view;
     }
     // One of a slot's three matrices (job = slot * 3 + part): the three go to different readers, so a single miss
     // takes about the time of its largest read rather than of all three in a row.
     void load_part(int idx,int part,size_t& read_bytes,size_t& direct_read) {
-        const auto bank=banks.at(slots[idx].key/256);
-        int id=slots[idx].key%256;
-        const Tensor* t[3]={bank.gate,bank.up,bank.down};
+        const auto& r=refs.at(slots[idx].key);
         uint8_t* p=storage.slot(idx,stride);
-        for(int k=0;k<part;k++) p+=padded_bytes(*t[k],id);
-        slots[idx].parts[size_t(part)].emplace(transfer(*t[part],id,p,read_bytes,direct_read));
+        for(int k=0;k<part;k++) p+=r[size_t(k)].padded();
+        slots[idx].parts[size_t(part)].emplace(transfer(r[size_t(part)],p,read_bytes,direct_read));
     }
     void reader() {
         for(;;) {
@@ -282,7 +290,6 @@ public:
         for(int layer=0;layer<40;++layer) {
             auto bank=bank_for(m,layer);
             banks.push_back(bank);
-            size_t total=0;
             for(const auto* t:{bank.gate,bank.up,bank.down}) {
                 if(compute) {
                     require(t->type==block2,"--gpu-experts requires a full 2-bit expert overlay");
@@ -290,12 +297,14 @@ public:
                     require(t->dim[0]==(down?512:2048) && t->dim[1]==(down?2048:512),
                             "unexpected GPU expert dimensions");
                 }
-                size_t size=expert_bytes(*t);
-                require(size<=64u<<20,"expert matrix too large");
+                require(t->file,"routed experts need a file");
                 files.try_emplace(t->file,*t->file,direct);
-                total+=align(size+page-1);
             }
-            stride=std::max(stride,total);
+            // a slot holds the largest expert, each matrix with what its page alignment in the file adds
+            for(int id=0;id<256;id++) {
+                auto& r=refs.emplace_back(std::array{locate(*bank.gate,id),locate(*bank.up,id),locate(*bank.down,id)});
+                stride=std::max(stride,r[0].padded()+r[1].padded()+r[2].padded());
+            }
         }
         lookup.assign(banks.size()*256,none);
         size_t count=std::min(lookup.size(),budget/stride);
@@ -436,15 +445,12 @@ public:
     const ExpertViews& views(int idx) const {return *slots.at(idx).views;}
     // Where a slot's gate, up and down data are (or will be once its reads finish): known from the slot alone.
     std::array<const uint8_t*,3> addresses(int idx) {
-        const auto bank=banks.at(slots.at(idx).key/256);
-        int id=slots[idx].key%256;
-        const Tensor* t[3]={bank.gate,bank.up,bank.down};
+        const auto& refs_of=refs.at(slots.at(idx).key);
         uint8_t* p=storage.slot(idx,stride);
         std::array<const uint8_t*,3> a{};
-        for(int k=0;k<3;k++) {
-            const size_t n=expert_bytes(*t[k]),off=size_t(t[k]->data.data()-t[k]->file->bytes.data())+size_t(id)*n;
-            a[size_t(k)]=p+off%page;
-            p+=padded_bytes(*t[k],id);
+        for(size_t k=0;k<3;k++) {
+            a[k]=p+refs_of[k].offset%page;
+            p+=refs_of[k].padded();
         }
         return a;
     }

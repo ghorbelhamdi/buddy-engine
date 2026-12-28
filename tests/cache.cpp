@@ -13,10 +13,10 @@ static void check(ExpertCache& cache,const Model& model,int layer,std::vector<in
           for(auto [i,got]:group) {
             require(shared && !count.at(i)++,"callback order or duplicate");
             auto verify=[&](auto input,auto output) {
-                size_t size=input->data.size()/input->dim[2];
-                require(output->dim[2]==1 && output->rows==output->dim[1] && output->data.size()==size,
-                        "cached tensor dimensions");
-                require(std::memcmp(input->data.data()+size*i,output->data.data(),size)==0,
+                const auto want=input->expert(size_t(i));
+                require(output->dim[2]==1 && output->rows==output->dim[1] && output->type==want.type &&
+                        output->data.size()==want.data.size(),"cached tensor dimensions");
+                require(std::memcmp(want.data.data(),output->data.data(),want.data.size())==0,
                         "cached tensor contents");
             };
             verify(bank.gate,got.gate);verify(bank.up,got.up);verify(bank.down,got.down);

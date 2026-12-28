@@ -55,11 +55,22 @@ inline Vec row(const Tensor& t,size_t index=0) {
 using Batch=std::vector<Vec>;
 // Scale the input once per 64 activations and reuse for every output channel.
 // Use memcpy loads for the encoded rows: mapped bytes may not own C++ objects.
-template<int bits> inline void packed_project(const Tensor& t,std::span<const Input> inputs,
-                                              std::span<Output> outputs,size_t expert) {
+// The two forms of a row: blocks with their scales, read as they are, and the expert encodings, through expert_block.
+template<int bits> struct BlockRows {
     using B=packed::Block<bits>;
+    static bool fits(const Tensor& t) {return t.stride==t.dim[0]/64*sizeof(B);}
+    static B at(const Tensor&,const uint8_t* row,size_t,size_t b) {return load<B>(row+b*sizeof(B));}
+};
+struct ExpertRows {
+    static bool fits(const Tensor& t) {return t.packed();}
+    static packed::Codes at(const Tensor& t,const uint8_t* row,size_t blocks,size_t b) {
+        return expert_block(t.encoding(),row,blocks,b);
+    }
+};
+template<class Rows> inline void packed_project(const Tensor& t,std::span<const Input> inputs,
+                                              std::span<Output> outputs,size_t expert) {
     size_t blocks=t.dim[0]/64, rows=t.dim[1];
-    require(t.stride==blocks*sizeof(B) && expert<t.dim[2] &&
+    require(Rows::fits(t) && expert<t.dim[2] &&
             inputs.size()==outputs.size(),"invalid packed matrix");
     std::vector<packed::Activation> activations(mul(inputs.size(),blocks));
     for(size_t c=0;c<inputs.size();c++) {
@@ -74,7 +85,7 @@ template<int bits> inline void packed_project(const Tensor& t,std::span<const In
                 const auto* x=activations.data()+c*blocks;
                 float sum=0;
                 for(size_t k=0;k<blocks;++k) {
-                    const auto w=load<B>(p+k*sizeof(B));
+                    const auto w=Rows::at(t,p,blocks,k);
                     sum+=packed::dot64(w,x[k])*w.scale*x[k].scale;
                 }
                 outputs[c][r]=sum;
@@ -86,13 +97,15 @@ template<int bits> inline void packed_project(const Tensor& t,std::span<const In
 }
 inline void packed_dispatch(const Tensor& t,std::span<const Input> inputs,
                              std::span<Output> outputs,size_t expert) {
-    if(t.type==block2) packed_project<2>(t,inputs,outputs,expert);
-    else packed_project<4>(t,inputs,outputs,expert);
+    if(t.type==block2) packed_project<BlockRows<2>>(t,inputs,outputs,expert);
+    else if(t.type==block4) packed_project<BlockRows<4>>(t,inputs,outputs,expert);
+    else packed_project<ExpertRows>(t,inputs,outputs,expert);
 }
 
 // Straightforward reference implementation. The backend can replace matvec
 // without changing attention, state transitions or MoE selection.
 inline Vec matvec(const Tensor& t,Input x,size_t expert=0) {
+    if(t.type==bank) return matvec(t.expert(expert),x);
     size_t rows=t.dim[1];
     require(t.dim[0]==x.size() && expert<t.dim[2],"projection shape");
     Vec result(rows);
@@ -123,6 +136,7 @@ inline Vec matvec(const Tensor& t,Input x,size_t expert=0) {
 
 inline Batch project(const Tensor& t,const Batch& x,size_t expert=0) {
     require(!x.empty() && expert<t.dim[2],"empty projection or bad expert");
+    if(t.type==bank) return project(t.expert(expert),x);
     if(x.size()==1) {
         Batch only;
         only.push_back(matvec(t,x[0],expert));
@@ -445,14 +459,21 @@ struct Reference : SequenceState {
     }
 #endif
     Batch feedforward(const Batch& x,int layer,Profile& stats) const {
+        // An expert with rotated weights takes rotated inputs; its outputs are plain either way.
+        auto routed=[&](const Tensor& weights,const Batch& in) {
+            if(!weights.rotated()) return project(weights,in);
+            Batch turned=in;
+            for(auto& v:turned) packed::rotate(v,model.signs.at(v.size()));
+            return project(weights,turned);
+        };
         auto ffn=[&](ExpertBank bank,int id,const Batch& in) {
-            Batch gate=project(*bank.gate,in,id);
-            Batch up=project(*bank.up,in,id);
+            Batch gate=routed(bank.gate->expert(id),in);
+            Batch up=routed(bank.up->expert(id),in);
             for(size_t c=0;c<in.size();++c) {
                 require(gate[c].size()==up[c].size(),"expert dimensions");
                 for(size_t i=0;i<up[c].size();i++) up[c][i]*=silu(gate[c][i]);
             }
-            return project(*bank.down,up,id);
+            return routed(bank.down->expert(id),up);
         };
         auto scores=project(weight("ffn_gate_inp"),x);
         Batch out;
@@ -486,7 +507,7 @@ struct Reference : SequenceState {
 #ifdef BUDDY_VULKAN
         // GPU expert path: every (column, expert) pair of the step on the GPU in one submission while the CPU computes
         // the shared expert. Prompt batches (more columns) stay on the CPU path below.
-        if(x.size()<=GpuExperts::max_cols && active.size()<=cache->capacity() && gpu_experts_usable(layer)) {
+        if(x.size()<=GpuExperts::max_cols && gpu_experts_usable(layer) && active.size()<=cache->capacity()) {
             routed_gpu(x,layer,routes,active,out,shared);
             return out;
         }

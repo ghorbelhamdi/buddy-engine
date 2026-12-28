@@ -25,15 +25,87 @@ template<int bits> inline void unpack(const uint8_t* src,std::span<float> out) {
     }
 }
 
-// Scalar reference path. A row is contiguous, including when addressing
+// Digits of a byte that is a fraction of 256, most significant first.
+template<unsigned base> inline uint8_t digit(unsigned& fraction) {
+    fraction*=base;
+    const auto d=uint8_t(fraction>>8);
+    fraction&=255;
+    return d;
+}
+// Weights 64b .. 64b+63 of an expert's row. The kernels in shaders/moe_layout*.glsl read the same bytes.
+inline packed::Codes expert_block(uint32_t encoding,const uint8_t* row,size_t blocks,size_t b) {
+    packed::Codes w;
+    auto two_bits=[&](const uint8_t* p) {
+        w.a=2; w.b=3;
+        for(size_t i=0;i<64;i++) w.code[i]=(p[i%16]>>(2*(i/16)))&3;
+    };
+    if(encoding==block2) {
+        w.scale=load<float>(row+20*b);
+        two_bits(row+20*b+4);
+    } else if(encoding==plane2) {
+        w.scale=packed::small_scale(row[b]);
+        two_bits(row+blocks+16*b);
+    } else if(encoding==trit) {
+        const uint8_t* p=row+b/8*108;
+        const size_t part=b%8/2,half=b%2;   // of 128 weights, and which half of it
+        const uint8_t* fives=p+12+24*part;
+        w.b=1;
+        w.scale=packed::log_scale(p[part]);
+        unsigned last=p[4+2*part+half];     // four digits: the last two weights of each 32
+        for(size_t c=0;c<2;c++) {
+            uint8_t* out=w.code.data()+32*c;
+            const size_t chunk=2*half+c;
+            for(size_t k=0;k<4;k++) {
+                unsigned f=fives[4*chunk+k];
+                for(size_t j=0;j<5;j++) out[4*j+k]=digit<3>(f);
+            }
+            for(size_t k=0;k<2;k++) {
+                unsigned f=fives[16+2*chunk+k];
+                for(size_t j=0;j<4;j++) out[20+4*k+j]=digit<3>(f);
+                out[28+k]=digit<3>(f);
+            }
+            out[30]=digit<3>(last);
+            out[31]=digit<3>(last);
+        }
+    } else {
+        require(encoding==five,"not an expert encoding");
+        const uint8_t* p=row+b/2*40;
+        uint64_t rest=0;
+        std::memcpy(&rest,p+32,6);
+        w.b=2;
+        w.scale=half(load<uint16_t>(p+38));
+        for(size_t c=0;c<2;c++) {
+            uint8_t* out=w.code.data()+32*c;
+            const size_t chunk=2*(b%2)+c;
+            for(size_t j=0;j<4;j++) {
+                const unsigned x=p[8*chunk+j],y=p[8*chunk+4+j];
+                const auto high=unsigned(rest>>(12*chunk+3*j))&7;
+                unsigned f=x&254,g=y&254,h=((x&1)|(y&1)<<1|high<<2)<<3;
+                for(size_t i=0;i<3;i++) {out[4*i+j]=digit<5>(f); out[12+4*i+j]=digit<5>(g);}
+                for(size_t i=0;i<2;i++) out[24+4*i+j]=digit<5>(h);
+            }
+        }
+    }
+    return w;
+}
+
+// Scalar reference path. Rows of a tensor with rotated() weights come out as stored, for rotated inputs. A row is contiguous, including when addressing
 // the third (expert) dimension as expert * rows_per_expert + output.
 inline void decode(const Tensor& tensor,size_t row,std::span<float> out) {
     require(out.size()==tensor.dim[0],"row width mismatch");
+    if(tensor.type==bank) return decode(tensor.expert(row/tensor.dim[1]),row%tensor.dim[1],out);
     auto src=tensor.row(row).data();
     const auto type=tensor.type;
     const auto n=out.size();
     if(type==block2) return unpack<2>(src,out);
     if(type==block4) return unpack<4>(src,out);
+    if(tensor.packed()) {
+        for(size_t b=0;b<n/64;b++) {
+            const auto w=expert_block(tensor.encoding(),src,n/64,b);
+            for(size_t j=0;j<64;j++) out[64*b+j]=w.scale*float(w.a*w.code[j]-w.b);
+        }
+        return;
+    }
     if(type==0) {std::memcpy(out.data(),src,n*4);return;}
     if(type==1 || type==30) {
         for(size_t i=0;i<n;++i) {
