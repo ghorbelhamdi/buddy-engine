@@ -15,6 +15,7 @@ if [ "${DOTPROD:-0}" = 1 ]; then
 fi
 if [ "${VULKAN:-0}" = 1 ]; then
     "${CXX:-c++}" "$@" tests/vulkan_output.cpp -ldl -o build/vulkan_output
+    "${CXX:-c++}" "$@" tests/gpu_overlay_test.cpp -ldl -o build/gpu_overlay_test
 fi
 build/packed
 build/context

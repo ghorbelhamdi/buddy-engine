@@ -16,6 +16,7 @@
 #include <iostream>
 #include <list>
 #include <mutex>
+#include <numeric>
 #include <thread>
 
 namespace buddy {
@@ -67,6 +68,15 @@ class ExpertCache {
         std::array<std::optional<Tensor>,3> parts;   // gate, up, down as their reads finish (each read by its own reader)
         int remaining=0;
     };
+    // Slots of one size. An overlay whose experts have two sizes gets a pool of each: slots hold experts of their own
+    // size only, so nothing is wasted on the smaller ones. Slots are numbered through the pools in order.
+    struct Pool {
+        size_t stride=0,count=0;
+        size_t most=0;     // experts of this size a layer has at most
+        size_t experts=0;  // and the model
+        std::list<int> available;   // unpinned slots, the last used first
+        uint64_t hits=0,misses=0;
+    };
     struct Storage {
         uint8_t* p=nullptr;
         size_t size=0;
@@ -74,11 +84,15 @@ class ExpertCache {
         std::unique_ptr<VulkanArena> vk;
         std::unique_ptr<GpuExperts> gpu;   // slots in GPU storage buffers, computed on by the GPU expert path
 #endif
-        void init(size_t count,size_t step,bool vulkan,bool compute=false) {
-            size_t bytes=count*step;
+        std::vector<std::pair<size_t,size_t>> pools;   // slots, stride
+        void init(const std::vector<Pool>& of,bool vulkan,bool compute=false) {
+            size_t bytes=0;
+            for(auto& pool:of) {pools.push_back({pool.count,pool.stride}); bytes+=pool.count*pool.stride;}
             if(compute) {
 #ifdef BUDDY_VULKAN
-                gpu=std::make_unique<GpuExperts>(count,step);
+                std::vector<GpuExperts::Pool> sizes;
+                for(auto [count,step]:pools) sizes.push_back({count,step});
+                gpu=std::make_unique<GpuExperts>(std::move(sizes));
                 size=bytes;
                 return;
 #else
@@ -88,7 +102,8 @@ class ExpertCache {
             if(vulkan) {
 #ifdef BUDDY_VULKAN
                 vk=std::make_unique<VulkanArena>();
-                vk->init(count,step);
+                require(pools.size()==1,"one slot size expected");
+                vk->init(pools[0].first,pools[0].second);
                 size=bytes;
                 return;
 #else
@@ -99,22 +114,29 @@ class ExpertCache {
             require(ptr!=MAP_FAILED,"cannot reserve expert arena");
             p=static_cast<uint8_t*>(ptr); size=bytes;
         }
-        uint8_t* slot(size_t idx,size_t step) {
+        uint8_t* slot(size_t idx) {
 #ifdef BUDDY_VULKAN
             if(gpu) return gpu->slot(idx);
             if(vk) return vk->at(idx);
 #endif
-            return p+idx*step;
+            size_t at=0;
+            for(auto [count,step]:pools) {
+                if(idx<count) return p+at+idx*step;
+                idx-=count; at+=count*step;
+            }
+            throw std::runtime_error("expert slot outside the arena");
         }
         ~Storage() {if(p) munmap(p,size);}
     } storage;
     std::vector<ExpertBank> banks;
     std::map<const Mapping*,DirectFile> files;
-    size_t stride=0;
+    // Only the inference thread owns LRU ordering and slot allocation.
+    std::vector<Pool> pools;
+    std::vector<uint8_t> pool_of;   // by key
     std::vector<Slot> slots;
     std::vector<int> lookup;
-    // Only the inference thread owns LRU ordering and slot allocation.
-    std::list<int> available;
+    Pool& pool(int idx) {return pools[pools.size()==2 && size_t(idx)>=pools[0].count];}   // of a slot
+    Pool& home(int key) {return pools[pool_of[size_t(key)]];}                                // of an expert
     std::vector<std::list<int>::iterator> where;
     std::mutex lock;
     std::condition_variable work,done;
@@ -177,7 +199,7 @@ private:
     // takes about the time of its largest read rather than of all three in a row.
     void load_part(int idx,int part,size_t& read_bytes,size_t& direct_read) {
         const auto& r=refs.at(slots[idx].key);
-        uint8_t* p=storage.slot(idx,stride);
+        uint8_t* p=storage.slot(size_t(idx));
         for(int k=0;k<part;k++) p+=r[size_t(k)].padded();
         slots[idx].parts[size_t(part)].emplace(transfer(r[size_t(part)],p,read_bytes,direct_read));
     }
@@ -212,13 +234,15 @@ private:
         work.notify_all();
         for(auto& r:readers) if(r.joinable()) r.join();
     }
-    void pin(int idx) {available.erase(where[idx]);}
+    void pin(int idx) {pool(idx).available.erase(where[idx]);}
     void release(int idx) {
+        auto& available=pool(idx).available;
         available.push_front(idx);
         where[idx]=available.begin();
     }
     // (wake: false when the caller wakes the readers itself, once for several)
     int start_read(int key,bool wake=true) {
+        auto& available=home(key).available;
         require(!available.empty(),"every expert slot is in use");
         int idx=available.back();
         if(ahead && slots[idx].key!=none) {
@@ -277,12 +301,76 @@ private:
         direct_bytes+=slot.direct_bytes;
     }
     bool failed=false;
+    // A slot holds an expert's three matrices, each with what its page alignment in the file adds.
+    size_t padded(size_t key) const {return refs[key][0].padded()+refs[key][1].padded()+refs[key][2].padded();}
+    // One pool with room for the largest expert, or two when the experts have exactly two sizes and the budget holds a
+    // whole layer in both. The budget is then split by the bytes of all experts of each size, so the same share of both
+    // is cached; BUDDY_CACHE_SPLIT=N gives the larger ones N percent of it instead (0: one pool).
+    void size_pools(size_t budget,bool may_split) {
+        std::map<size_t,std::vector<size_t>> sizes;   // experts of a size by layer
+        for(size_t key=0;key<refs.size();key++) {
+            auto& n=sizes[padded(key)];
+            n.resize(banks.size());
+            n[key/256]++;
+        }
+        for(auto& [stride,n]:sizes) {
+            Pool p;
+            p.stride=stride;
+            p.most=*std::ranges::max_element(n);
+            p.experts=std::accumulate(n.begin(),n.end(),size_t(0));
+            pools.push_back(std::move(p));
+        }
+        const char* percent=std::getenv("BUDDY_CACHE_SPLIT");
+        const long share=percent?std::strtol(percent,nullptr,10):-1;
+        require(!percent || (share>=0 && share<=90),"BUDDY_CACHE_SPLIT must be 0 to 90");
+        if(may_split && pools.size()==2 && share!=0) {
+            auto &small=pools[0],&large=pools[1];
+            if(budget>=small.most*small.stride+large.most*large.stride) {
+                const double of=share>0?double(share)/100:
+                    double(large.experts*large.stride)/double(large.experts*large.stride+small.experts*small.stride);
+                large.count=std::clamp(size_t(double(budget)*of/double(large.stride)),large.most,
+                                       std::min(large.experts,(budget-small.most*small.stride)/large.stride));
+                small.count=std::min(small.experts,(budget-large.count*large.stride)/small.stride);
+                large.count=std::min(large.experts,(budget-small.count*small.stride)/large.stride);   // (what the small ones can't use)
+                pool_of.resize(refs.size());
+                for(size_t key=0;key<refs.size();key++) pool_of[key]=padded(key)!=small.stride;
+                return;
+            }
+        }
+        Pool one;
+        one.stride=pools.back().stride;
+        one.most=256; one.experts=refs.size();
+        one.count=std::min(refs.size(),budget/one.stride);
+        pools.clear();
+        pools.push_back(std::move(one));
+        pool_of.assign(refs.size(),0);
+    }
+#ifdef BUDDY_VULKAN
+    // The kernels for every encoding the overlay has. What the GPU can't read is refused here, before anything runs.
+    void prepare_gpu(const Model& m) {
+        if(m.signs.contains(2048) && m.signs.contains(512)) storage.gpu->rotation(m.signs.at(2048),m.signs.at(512));
+        for(size_t key=0;key<refs.size();key++) {
+            const auto& r=refs[key];
+            require(r[0].type==r[1].type,"--gpu-experts needs one encoding for the gate and up matrices of an expert");
+            require(r[2].type==refs[key/256*256][2].type,"--gpu-experts needs one encoding for the down matrices of a layer");
+            storage.gpu->support(r[0].type,r[2].type);
+        }
+    }
+#endif
 public:
     uint64_t hits=0,misses=0,evictions=0,bytes=0,direct_bytes=0;
     uint64_t prefetches=0,useful=0;
     double wait_seconds=0;
     size_t capacity() const {return slots.size();}
     size_t reserved() const {return storage.size;}
+    // Room for these experts of a layer at the same time, and for any whole layer.
+    bool holds(int layer,std::span<const int> ids) const {
+        std::array<size_t,2> n{};
+        for(int id:ids) n[pool_of.at(size_t(256*layer+id))]++;
+        for(size_t i=0;i<pools.size();i++) if(n[i]>pools[i].count) return false;
+        return true;
+    }
+    bool holds_a_layer() const {return std::ranges::all_of(pools,[](const Pool& p) {return p.count>=p.most;});}
     ExpertCache(const Model& m,size_t budget,size_t threads,bool direct=true,bool vulkan=false,size_t lookahead=0,bool compute=false)
         :ahead(lookahead) {
         require(ahead<=8,"prefetch must be between zero and eight");
@@ -292,7 +380,6 @@ public:
             banks.push_back(bank);
             for(const auto* t:{bank.gate,bank.up,bank.down}) {
                 if(compute) {
-                    require(t->type==block2,"--gpu-experts requires a full 2-bit expert overlay");
                     bool down=t==bank.down;
                     require(t->dim[0]==(down?512:2048) && t->dim[1]==(down?2048:512),
                             "unexpected GPU expert dimensions");
@@ -300,17 +387,18 @@ public:
                 require(t->file,"routed experts need a file");
                 files.try_emplace(t->file,*t->file,direct);
             }
-            // a slot holds the largest expert, each matrix with what its page alignment in the file adds
-            for(int id=0;id<256;id++) {
-                auto& r=refs.emplace_back(std::array{locate(*bank.gate,id),locate(*bank.up,id),locate(*bank.down,id)});
-                stride=std::max(stride,r[0].padded()+r[1].padded()+r[2].padded());
-            }
+            for(int id=0;id<256;id++) refs.emplace_back(std::array{locate(*bank.gate,id),locate(*bank.up,id),locate(*bank.down,id)});
         }
         lookup.assign(banks.size()*256,none);
-        size_t count=std::min(lookup.size(),budget/stride);
+        size_pools(budget,!vulkan || compute);
+        size_t count=0;
+        for(auto& p:pools) count+=p.count;
         require(count>0,"expert budget below one slot");
         require(!compute || count>=16,"GPU experts need at least 16 slots");
-        storage.init(count,stride,vulkan,compute);
+        storage.init(pools,vulkan,compute);
+#ifdef BUDDY_VULKAN
+        if(compute) prepare_gpu(m);
+#endif
         slots.resize(count);
         where.resize(count);
         for(size_t i=0;i<count;++i) release(i);
@@ -323,12 +411,17 @@ public:
 #ifdef BUDDY_VULKAN
         if(storage.vk) out<<"vulkan_allocated="<<storage.vk->allocated_bytes()<<" ";
 #endif
+        size_t occupied=0;
+        for(size_t key=0;key<lookup.size();key++) if(lookup[key]!=none) occupied+=pools[pool_of[key]].stride;
         out<<"expert_cache slots="<<capacity()<<" reserved="<<reserved()
-           <<" occupied_slot_bytes="<<(lookup.size()-std::count(lookup.begin(),lookup.end(),none))*stride
+           <<" occupied_slot_bytes="<<occupied
            <<" hits="<<hits<<" misses="<<misses<<" evictions="<<evictions
            <<" payload_bytes="<<bytes<<" direct_bytes="<<direct_bytes
            <<" prefetches="<<prefetches<<" useful="<<useful
            <<" wait_seconds="<<wait_seconds<<'\n';
+        if(pools.size()==2) for(auto& p:pools)
+            out<<"expert_cache pool slot_bytes="<<p.stride<<" slots="<<p.count<<" experts="<<p.experts
+               <<" hits="<<p.hits<<" misses="<<p.misses<<'\n';
     }
 
     // Called at the boundary before next-layer attention. Confidence comes
@@ -345,12 +438,23 @@ public:
             if(popularity(a)!=popularity(b)) return popularity(a)>popularity(b);
             return history[a].last>history[b].last;
         });
-        auto target=std::min({ahead,candidates.size(),capacity()/4});
-        for(size_t i=0;i<target;i++) {
-            predicted.push_back(start_read(candidates[i]));
-            ++prefetches;
+        for(int key:candidates) {
+            if(predicted.size()>=ahead) break;
+            if(may_predict(key)) predict(key);
         }
     }
+private:
+    // Predictions take a quarter of a pool at most.
+    bool may_predict(int key) {
+        auto& p=home(key);
+        const auto taken=std::ranges::count_if(predicted,[&](int idx) {return &pool(idx)==&p;});
+        return size_t(taken)<p.count/4 && !p.available.empty();
+    }
+    void predict(int key) {
+        predicted.push_back(start_read(key));
+        ++prefetches;
+    }
+public:
 
 #ifdef BUDDY_VULKAN
     GpuExperts* gpu() {return storage.gpu.get();}
@@ -365,11 +469,9 @@ public:
     size_t prefetch_ids(int layer,std::span<const int> ids,size_t limit) {
         require(!failed && layer>=0 && layer<int(banks.size()) && predicted.empty(),"prefetch sequence");
         for(int id:ids) {
-            if(predicted.size()>=std::min(limit,capacity()/4) || available.empty()) break;
+            if(predicted.size()>=limit) break;
             int key=256*layer+id;
-            if(id<0 || id>=256 || lookup[key]!=none) continue;
-            predicted.push_back(start_read(key));
-            ++prefetches;
+            if(id>=0 && id<256 && lookup[key]==none && may_predict(key)) predict(key);
         }
         return predicted.size();
     }
@@ -394,7 +496,7 @@ public:
         if(storage.gpu) storage.gpu->recover();
 #endif
         predicted.clear();
-        available.clear();
+        for(auto& p:pools) p.available.clear();
         std::fill(lookup.begin(),lookup.end(),none);
         for(size_t i=0;i<slots.size();i++) {slots[i]=Slot{}; release(int(i));}
         failed=false;
@@ -408,7 +510,7 @@ public:
             require(id>=0 && id<256 && !seen[id],"invalid or duplicate expert");
             seen[id]=true;
         }
-        require(ids.size()<=capacity(),"cache smaller than one layer's experts");
+        require(holds(layer,ids),"cache smaller than one layer's experts");
         failed=true;
         ++epochs[layer];
         Acquired a;
@@ -423,8 +525,8 @@ public:
             touch(key);
             int idx=lookup[key];
             bool prefetched=idx!=none && std::find(predicted.begin(),predicted.end(),idx)!=predicted.end();
-            if(prefetched || idx==none) ++misses;
-            else {pin(idx); ++hits;}
+            if(prefetched || idx==none) {++misses; ++home(key).misses;}
+            else {pin(idx); ++hits; ++home(key).hits;}
             a.slots.push_back(idx);
             a.resident.push_back(!prefetched && idx!=none);
         }
@@ -446,7 +548,7 @@ public:
     // Where a slot's gate, up and down data are (or will be once its reads finish): known from the slot alone.
     std::array<const uint8_t*,3> addresses(int idx) {
         const auto& refs_of=refs.at(slots.at(idx).key);
-        uint8_t* p=storage.slot(idx,stride);
+        uint8_t* p=storage.slot(size_t(idx));
         std::array<const uint8_t*,3> a{};
         for(size_t k=0;k<3;k++) {
             a[k]=p+refs_of[k].offset%page;
@@ -489,16 +591,16 @@ public:
             touch(key);
             int idx=lookup[key];
             if(idx!=none && std::find(predicted.begin(),predicted.end(),idx)!=predicted.end()) {
-                ++misses;
+                ++misses; ++home(key).misses;
                 continue;
             }
-            if(idx==none) {missing.push_back(key); ++misses;}
-            else {pin(idx);cached.push_back(idx);++hits;}
+            if(idx==none) {missing.push_back(key); ++misses; ++home(key).misses;}
+            else {pin(idx);cached.push_back(idx);++hits;++home(key).hits;}
         }
         predicted.clear();
         size_t next=0;
         auto fill=[&] {
-            while(next<missing.size() && !available.empty() && in_flight.size()<2*readers.size())
+            while(next<missing.size() && !home(missing[next]).available.empty() && in_flight.size()<2*readers.size())
                 in_flight.push_back(start_read(missing[next++]));
         };
         fill();

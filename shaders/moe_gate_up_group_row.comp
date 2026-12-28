@@ -13,8 +13,8 @@
 #define WG 128u
 #endif
 #ifndef TC
-#define TC 2u   // tests/gpu_layout_bench.sh: up to 1.6x as fast as 4 at 1 and 4 tokens an expert, within 5% at 16. Synthetic
-               // weights: today's kernel measured the other way round on a real prompt, so time it there again
+#define TC 4u   // routes a workgroup. tests/gpu_overlay_test.cpp, real experts, ternary gate/up, ms a layer with 4 and with 2:
+               // 754 tokens 32.8 / 41.8, 256 15.9 / 21.7, 128 10.9 / 12.5, 64 8.2 / 7.7, 34 5.2 / 4.8
 #endif
 layout(local_size_x=WG) in;
 layout(set=0,binding=0,std430) readonly buffer Lb { uint L[]; };

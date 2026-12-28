@@ -28,6 +28,21 @@ glslangValidator -V --target-env vulkan1.3 -DXGLOBAL --vn spv_q5k_matvec_wide sh
 # fewer combining steps), picked by GpuExperts (BUDDY_MOE_LPR=<gate/up>,<down>)
 for l in 16 8 4 2 1; do glslangValidator -V --target-env vulkan1.3 -Ishaders -DLPR=${l}u --vn spv_moe_gate_up_one_$l shaders/moe_gate_up_one.comp -o src/spv_moe_gate_up_one_$l.inc >/dev/null; done
 for l in 8 4 2 1; do glslangValidator -V --target-env vulkan1.3 -Ishaders -DLPR=${l}u --vn spv_moe_down_one_$l shaders/moe_down_one.comp -o src/spv_moe_down_one_$l.inc >/dev/null; done
+# the smaller expert encodings (shaders/moe_layout.glsl): one column, a pair of columns that share the expert, and the
+# prompt kernels
+for l in plane2:2 trit:4 five:6; do
+    e=${l%:*}; n=${l#*:}
+    row() { glslangValidator -V --target-env vulkan1.3 -Ishaders -DLAYOUT=$n "$@" >/dev/null; }
+    row -DLPR=4u --vn spv_moe_gate_up_$e shaders/moe_gate_up_row.comp -o src/spv_moe_gate_up_$e.inc
+    row -DLPR=4u -DPAIR --vn spv_moe_gate_up_${e}_pair shaders/moe_gate_up_row.comp -o src/spv_moe_gate_up_${e}_pair.inc
+    row -DLPR=2u --vn spv_moe_down_$e shaders/moe_down_row.comp -o src/spv_moe_down_$e.inc
+    row -DLPR=2u -DPAIR --vn spv_moe_down_${e}_pair shaders/moe_down_row.comp -o src/spv_moe_down_${e}_pair.inc
+    row --vn spv_moe_gate_up_group_$e shaders/moe_gate_up_group_row.comp -o src/spv_moe_gate_up_group_$e.inc
+    row --vn spv_moe_down_group_$e shaders/moe_down_group_row.comp -o src/spv_moe_down_group_$e.inc
+done
+for s in moe_quant moe_quant_rotate moe_sum; do
+    glslangValidator -V --target-env vulkan1.3 --vn "spv_$s" "shaders/$s.comp" -o "src/spv_$s.inc" >/dev/null
+done
 # prompt chunks read layer by layer: each routed expert once over all its tokens of the chunk, then the weighted sums
 for s in moe_gate_up_group moe_down_group moe_sum_group; do
     glslangValidator -V --target-env vulkan1.3 --vn "spv_$s" "shaders/$s.comp" -o "src/spv_$s.inc" >/dev/null

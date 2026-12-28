@@ -13,6 +13,7 @@
 // Recurrent and KV state stay on the GPU; upload()/download() move them from/to the CPU's LayerState.
 // Each kernel was checked against the CPU path on real weights (tests/gpu_*_test.cpp).
 #include "gpu_experts.hpp"
+#include "gpu_expert_chunks.hpp"
 #include "forward.hpp"
 #include <array>
 #include <string>
@@ -71,20 +72,17 @@ namespace spv {
 #include "spv_idx_q.inc"
 #include "spv_idx_score.inc"
 #include "spv_idx_select.inc"
-#include "spv_moe_gate_up_group.inc"
 #include "spv_attn_split_heads.inc"
 #include "spv_attn_prompt.inc"
 #ifndef SPLIT_HPW
 #define SPLIT_HPW 4
 #endif
-#include "spv_moe_down_group.inc"
-#include "spv_moe_sum_group.inc"
 }
 
 class GpuLayers {
 public:
     static constexpr size_t positions = Reference::gpu_positions;   // whole context: dense up to 2051 keys, then sparse
-    struct Routing { std::array<uint32_t, 8> ids; std::array<float, 8> coeff; float share; };
+    using Routing = ExpertChunks::Routing;
 
 private:
     using Buffer = GpuExperts::Buffer;
@@ -803,7 +801,7 @@ public:
             cbai.commandBufferCount = uint32_t(most);
             g.check(g.AllocateCommandBuffers(g.device, &cbai, pre.data()), "gpu layers: chunk command buffers");
             g.check(g.AllocateCommandBuffers(g.device, &cbai, post.data()), "gpu layers: chunk command buffers");
-            group_setup();
+            chunks = std::make_unique<ExpertChunks>(g, prompt_chunk, stamps != VK_NULL_HANDLE);
             for (size_t grp = 0; grp < most; grp++) {   // the same for every chunk and layer: offsets only
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 g.BeginCommandBuffer(pre[grp], &bi);
@@ -812,7 +810,7 @@ public:
                 for (const Buffer* b : {&H, &G2, &SHO, &RO}) { VkBufferCopy r{at, 0, b->size}; g.CmdCopyBuffer(pre[grp], CS.buffer, b->buffer, 1, &r); at += b->size; }
                 { VkBufferCopy r{grp * TOK.size, 0, TOK.size}; g.CmdCopyBuffer(pre[grp], CT.buffer, TOK.buffer, 1, &r); }
                 { VkBufferCopy r{grp * ROPE.size, 0, ROPE.size}; g.CmdCopyBuffer(pre[grp], CR.buffer, ROPE.buffer, 1, &r); }
-                { VkBufferCopy r{grp * MC * 2048 * 4, 0, MC * 2048 * 4}; g.CmdCopyBuffer(pre[grp], GY.buffer, chunk_y().buffer, 1, &r); }
+                { VkBufferCopy r{grp * MC * 2048 * 4, 0, MC * 2048 * 4}; g.CmdCopyBuffer(pre[grp], chunks->sums().buffer, chunk_y().buffer, 1, &r); }
                 barrier(pre[grp]);
                 uint32_t zero = 0;
                 g.CmdBindPipeline(pre[grp], VK_PIPELINE_BIND_POINT_COMPUTE, k_combine.pipe);
@@ -1006,150 +1004,31 @@ public:
         routed_src = nullptr;
         submits++;
     }
-    // The routed experts of one layer for a whole layer-major prompt chunk, in one submission: each expert runs once
-    // over all the chunk's tokens routed to it (moe_gate_up_group, moe_down_group: TC tokens a workgroup, its weights
-    // fetched once for them), then every token's weighted sum in rank order (moe_sum_group). x: the tokens' FFN
-    // inputs; r: their routing; where[id]: the expert's cache chunk and byte offsets (only the ids r names). A group's
-    // sums reach its combine through routed_from() before its next run().
+    // The routed experts of one layer for a whole layer-major prompt chunk (ExpertChunks). x: the tokens' FFN inputs, or
+    // empty when CX already holds every group's, in token order. A group's sums reach its combine through routed_from()
+    // before its next run().
     void chunk_experts(std::span<const Vec* const> x, std::span<const Routing> r, const std::array<GpuExperts::Route, 256>& where, PromptTimes* times) {
-        const size_t T = r.size(), blocks = 2048 / 64;
+        const size_t T = r.size();
         require(T > 0 && T <= prompt_chunk && (x.empty() || x.size() == T), "gpu layers: chunk experts");
-        group_setup();
-        auto* q8 = reinterpret_cast<int8_t*>(GX.data);
-        auto* sc = reinterpret_cast<float*>(GXS.data);
-        auto* sm = reinterpret_cast<int32_t*>(GXSUM.data);
-        for (size_t t = 0; t < T; t++) {   // as GpuExperts::fill
-            if (x.empty()) {   // CX already holds every group's inputs, in token order
-                auto in = kept_input(t / MC, t % MC);
-                for (size_t b = 0; b < blocks; b++) {
-                    size_t i = t * blocks + b;
-                    sc[i] = packed::quantize_sum(std::span<const float, 64>(in.data() + 64 * b, 64), q8 + 64 * i, sm[i]);
-                }
-                continue;
-            }
-            require(x[t]->size() == 2048, "gpu layers: expert input width");
-            for (size_t b = 0; b < blocks; b++) {
-                auto a = packed::quantize(std::span<const float, 64>(x[t]->data() + 64 * b, 64));
-                int sum = 0;
-                for (int i = 0; i < 64; i++) { q8[t * 2048 + b * 64 + i] = a.q[i]; sum += a.q[i]; }
-                sc[t * blocks + b] = a.scale; sm[t * blocks + b] = sum;
-            }
+        std::vector<const float*> in(T);
+        for (size_t t = 0; t < T; t++) {
+            require(x.empty() || x[t]->size() == 2048, "gpu layers: expert input width");
+            in[t] = x.empty() ? kept_input(t / MC, t % MC).data() : x[t]->data();
         }
-        std::array<uint32_t, 256> count{}, first{}, next{};
-        for (auto& ro : r) for (int k = 0; k < 8; k++) { require(ro.ids[k] < 256, "gpu router id"); count[ro.ids[k]]++; }
-        for (size_t e = 1; e < 256; e++) first[e] = first[e - 1] + count[e - 1];
-        next = first;
-        auto* L = reinterpret_cast<uint32_t*>(GL.data);
-        auto* co = reinterpret_cast<float*>(GC.data);
-        for (size_t t = 0; t < T; t++)
-            for (int k = 0; k < 8; k++) { uint32_t e = r[t].ids[k]; L[next[e]++] = uint32_t(t * 8 + k); co[t * 8 + k] = r[t].coeff[k]; }
-        if (times) times->enter(PromptTimes::expert_submit);
-        g.ResetCommandBuffer(gcmd, 0);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        g.BeginCommandBuffer(gcmd, &bi);
-        if (gstamps) { g.CmdResetQueryPool(gcmd, gstamps, 0, 5); g.CmdWriteTimestamp(gcmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gstamps, 0); }
-        auto mark = [&](uint32_t q) { if (gstamps) g.CmdWriteTimestamp(gcmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, gstamps, q); };
-        barrier(gcmd);
-        auto expert_set = [&](size_t chunk, int which) -> VkDescriptorSet {
-            require(chunk < g.chunks.size() && g.chunks[chunk].buffer, "gpu layers: expert chunk");
-            if (gsets.size() <= chunk) gsets.resize(chunk + 1);
-            auto& sets = gsets[chunk];
-            if (!sets[0]) {
-                sets[0] = set(k_gug, {&GL, &GX, &GXS, &GXSUM, &GH, &g.chunks[chunk]}, gpool);
-                sets[1] = set(k_dng, {&GL, &GHQ, &GHS, &GHSUM, &GP, &g.chunks[chunk]}, gpool);
-            }
-            return sets[which];
-        };
-        g.CmdBindPipeline(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_gug.pipe);
-        for (size_t e = 0; e < 256; e++) {
-            if (!count[e]) continue;
-            const auto& w = where[e];
-            require(w.gate % 4 == 0 && w.up % 4 == 0 && w.down % 4 == 0, "gpu layers: unaligned expert");
-            VkDescriptorSet ds = expert_set(w.chunk, 0);
-            uint32_t pc[6] = {512, uint32_t(blocks), first[e], count[e], uint32_t(w.gate / 4), uint32_t(w.up / 4)};
-            g.CmdBindDescriptorSets(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_gug.pl, 0, 1, &ds, 0, nullptr);
-            g.CmdPushConstants(gcmd, k_gug.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, pc);
-            g.CmdDispatch(gcmd, (512 + group_wg - 1) / group_wg, (count[e] + group_tc - 1) / group_tc, 1);
-        }
-        mark(1);
-        barrier(gcmd);
-        uint32_t pq[2] = {512, 512 / 64};
-        g.CmdBindPipeline(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_mq.pipe);
-        g.CmdBindDescriptorSets(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_mq.pl, 0, 1, &gq_set, 0, nullptr);
-        g.CmdPushConstants(gcmd, k_mq.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pq);
-        g.CmdDispatch(gcmd, 512 / 64, uint32_t(T * 8), 1);
-        mark(2);
-        barrier(gcmd);
-        g.CmdBindPipeline(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_dng.pipe);
-        for (size_t e = 0; e < 256; e++) {
-            if (!count[e]) continue;
-            const auto& w = where[e];
-            VkDescriptorSet ds = expert_set(w.chunk, 1);
-            uint32_t pc[6] = {2048, 512 / 64, first[e], count[e], uint32_t(w.down / 4), 0};
-            g.CmdBindDescriptorSets(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_dng.pl, 0, 1, &ds, 0, nullptr);
-            g.CmdPushConstants(gcmd, k_dng.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, pc);
-            g.CmdDispatch(gcmd, (2048 + group_wg - 1) / group_wg, (count[e] + group_tc - 1) / group_tc, 1);
-        }
-        mark(3);
-        barrier(gcmd);
-        uint32_t rows = 2048;
-        g.CmdBindPipeline(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_smg.pipe);
-        g.CmdBindDescriptorSets(gcmd, VK_PIPELINE_BIND_POINT_COMPUTE, k_smg.pl, 0, 1, &gs_set, 0, nullptr);
-        g.CmdPushConstants(gcmd, k_smg.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &rows);
-        g.CmdDispatch(gcmd, 2048 / 256, uint32_t(T), 1);
-        mark(4);
-        g.EndCommandBuffer(gcmd);
-        g.ResetFences(g.device, 1, &fence);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &gcmd;
-        g.check(g.QueueSubmit(g.queue, 1, &si, fence), "gpu layers: chunk experts submit");
-        auto start = std::chrono::steady_clock::now();
-        g.wait(fence);
-        double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const double waited = chunks->run(in, r, where, [&] { if (times) times->enter(PromptTimes::expert_submit); });
         wait_seconds += waited; chunk_expert_seconds += waited;
-        if (gstamps) {
-            uint64_t q[5];
-            g.check(g.GetQueryPoolResults(g.device, gstamps, 0, 5, sizeof q, q, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "gpu layers: chunk stamps");
-            for (int k = 0; k < 4; k++) chunk_phase[k] += (q[k + 1] - q[k]) * double(g.timestamp_ns) * 1e-9;
-        }
+        for (int k = 0; k < 4; k++) chunk_phase[k] = chunks->phase[k];
         submits++;
     }
-    void routed_from(size_t group) { routed_src = &GY; routed_off = group * MC * 2048 * 4; }
+    void routed_from(size_t group) { routed_src = &chunks->sums(); routed_off = group * MC * 2048 * 4; }
     bool timing() const { return stamps != VK_NULL_HANDLE; }
     double chunk_expert_seconds = 0, chunk_phase[4] = {};   // gate/up, quantization, down, sums (BUDDY_GPU_STAMPS)
 private:
-    VkQueryPool gstamps{};
     Buffer CS, CX, CT, CR;
     std::vector<VkCommandBuffer> pre, post;
-    static constexpr uint32_t group_tc = 4, group_wg = 128;   // TC and WG of the group shaders
-    Kernel k_gug, k_dng, k_smg, k_mq;
-    Buffer GX, GXS, GXSUM, GL, GC, GH, GHQ, GHS, GHSUM, GP, GY;
-    VkDescriptorPool gpool{};
-    std::vector<std::array<VkDescriptorSet, 2>> gsets;
-    VkDescriptorSet gq_set{}, gs_set{};
-    VkCommandBuffer gcmd{};
+    std::unique_ptr<ExpertChunks> chunks;
     const Buffer* routed_src = nullptr;
     size_t routed_off = 0;
-    void group_setup() {
-        if (gcmd) return;
-        const size_t T = prompt_chunk, R = T * 8;
-        k_gug = kernel(spv::spv_moe_gate_up_group, 6, 24); k_dng = kernel(spv::spv_moe_down_group, 6, 24);
-        k_smg = kernel(spv::spv_moe_sum_group, 3, 4); k_mq = kernel(spv::spv_moe_quant, 4, 8);
-        GX = g.make(T * 2048); GXS = g.make(T * 32 * 4); GXSUM = g.make(T * 32 * 4);
-        GL = g.make(R * 4); GC = g.make(R * 4);
-        GH = g.make(R * 512 * 4); GHQ = g.make(R * 512); GHS = g.make(R * 8 * 4); GHSUM = g.make(R * 8 * 4);
-        GP = g.make(R * 2048 * 4); GY = g.make(T * 2048 * 4);
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * 520};
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 520; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
-        g.check(g.CreateDescriptorPool(g.device, &dpi, nullptr, &gpool), "gpu layers: chunk pool");
-        gq_set = set(k_mq, {&GH, &GHQ, &GHS, &GHSUM}, gpool);
-        gs_set = set(k_smg, {&GC, &GP, &GY}, gpool);
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cbai.commandPool = g.cpool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
-        g.check(g.AllocateCommandBuffers(g.device, &cbai, &gcmd), "gpu layers: chunk command buffer");
-        if (stamps) {
-            VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 5;
-            g.check(g.CreateQueryPool(g.device, &qpi, nullptr, &gstamps), "gpu layers: chunk query pool");
-        }
-    }
 public:
     // MTP draft block on the GPU. e: the token's embedding after nextn.enorm (2048); previous: the target's hidden
     // state at the previous position (8192); pos: the draft position. The draft KV state is uploaded once from the CPU
@@ -1334,7 +1213,7 @@ inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode
     for(int i=0;i<40;++i) {
         prefix="blk."+std::to_string(i)+".";
         stats.mark(stats.attention);
-        require(gpu_experts_usable(i),"--gpu-layers needs 2-bit overlay experts on the GPU");
+        require(gpu_experts_usable(),"--gpu-layers needs an expert overlay on the GPU");
         std::vector<GpuLayers::Routing> r(C);
         std::vector<int> active;
         for(size_t c=0;c<C;c++) {
@@ -1354,11 +1233,12 @@ inline Batch Reference::forward_gpu(std::span<const uint32_t> tokens,Scores mode
         std::vector<uint8_t> resident;
         for(size_t c=0;c<C;c++)
             for(int k=0;k<8;k++) {
-                size_t a=size_t(std::find(active.begin(),active.end(),int(r[c].ids[k]))-active.begin());
+                const int id=int(r[c].ids[k]);
+                size_t a=size_t(std::find(active.begin(),active.end(),id)-active.begin());
                 auto at=cache->addresses(acq.slots[a]);
                 auto gt=gpu->locate(at[0]), u=gpu->locate(at[1]), d=gpu->locate(at[2]);
                 require(gt.first==u.first && u.first==d.first,"expert split across chunks");
-                list.push_back({gt.first,gt.second,u.second,d.second,uint32_t(c),r[c].coeff[k]});
+                list.push_back({gt.first,gt.second,u.second,d.second,uint32_t(c),r[c].coeff[k],cache->ref(i,0,id).type,cache->ref(i,2,id).type});
                 resident.push_back(acq.resident[a]);
             }
         static const bool overlap=!getenv("BUDDY_NO_EXPERT_OVERLAP");
@@ -1545,7 +1425,7 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
         poll_thermal();
         rollback.between=false;
         prefix="blk."+std::to_string(i)+".";
-        require(gpu_experts_usable(i),"--gpu-layers needs 2-bit overlay experts on the GPU");
+        require(gpu_experts_usable(),"--gpu-layers needs an expert overlay on the GPU");
         std::vector<int> active;
         std::array<int,256> at;
         at.fill(-1);
@@ -1562,7 +1442,7 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
                 const auto& v=cache->views(acq.slots[a]);
                 auto gt=gpu->locate(v.gate.data.data()), u=gpu->locate(v.up.data.data()), d=gpu->locate(v.down.data.data());
                 require(gt.first==u.first && u.first==d.first,"expert split across chunks");
-                where[size_t(active[a])]={gt.first,gt.second,u.second,d.second,0,0.0f};
+                where[size_t(active[a])]={gt.first,gt.second,u.second,d.second,0,0.0f,v.gate.type,v.down.type};
             }
             std::vector<const Vec*> xs;
             std::vector<GpuLayers::Routing> rs;
@@ -1618,7 +1498,7 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
                         const auto& v=cache->views(acq.slots[size_t(at[s.r[c].ids[k]])]);
                         auto gt=gpu->locate(v.gate.data.data()), u=gpu->locate(v.up.data.data()), d=gpu->locate(v.down.data.data());
                         require(gt.first==u.first && u.first==d.first,"expert split across chunks");
-                        list.push_back({gt.first,gt.second,u.second,d.second,uint32_t(c),s.r[c].coeff[k]});
+                        list.push_back({gt.first,gt.second,u.second,d.second,uint32_t(c),s.r[c].coeff[k],v.gate.type,v.down.type});
                     }
                 gpu->prepare(s.x,list);
             }

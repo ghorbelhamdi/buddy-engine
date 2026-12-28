@@ -409,7 +409,7 @@ struct Reference : SequenceState {
     }
     struct Route { size_t col; int rank; float coefficient; };
 #ifdef BUDDY_VULKAN
-    // Routed experts of one layer on the GPU (2-bit overlay experts): resident experts start at once, overlap() runs
+    // Routed experts of one layer on the GPU (overlay experts): resident experts start at once, overlap() runs
     // on the CPU meanwhile (the shared expert), misses follow once read. Adds the routed sums to out.
     template<class Overlap>
     void routed_gpu(const Batch& x,int layer,const std::array<std::vector<Route>,256>& routes,const std::vector<int>& active,
@@ -426,7 +426,7 @@ struct Reference : SequenceState {
                 std::array<std::pair<int,float>,8> order{};
                 for(int id:active) for(auto r:routes[id]) if(r.col==c) order[r.rank]={id,r.coefficient};
                 for(auto [id,coeff]:order) {
-                    list.push_back({0,0,0,0,uint32_t(c),coeff});
+                    list.push_back({0,0,0,0,uint32_t(c),coeff,cache->ref(layer,0,id).type,cache->ref(layer,2,id).type});
                     resident.push_back(ready[id]);
                     pending_ids.push_back(id);
                 }
@@ -453,10 +453,8 @@ struct Reference : SequenceState {
             }
             cache->release_all(acq.slots);
     }
-    bool gpu_experts_usable(int layer) const {
-        return cache && cache->gpu() && bank_for(model,layer).gate->type==block2
-           && bank_for(model,layer).up->type==block2 && bank_for(model,layer).down->type==block2;   // (2-bit overlay experts only)
-    }
+    // (the cache takes the GPU path only when every routed expert has an encoding it reads)
+    bool gpu_experts_usable() const { return cache && cache->gpu(); }
 #endif
     Batch feedforward(const Batch& x,int layer,Profile& stats) const {
         // An expert with rotated weights takes rotated inputs; its outputs are plain either way.
@@ -507,7 +505,7 @@ struct Reference : SequenceState {
 #ifdef BUDDY_VULKAN
         // GPU expert path: every (column, expert) pair of the step on the GPU in one submission while the CPU computes
         // the shared expert. Prompt batches (more columns) stay on the CPU path below.
-        if(x.size()<=GpuExperts::max_cols && gpu_experts_usable(layer) && active.size()<=cache->capacity()) {
+        if(x.size()<=GpuExperts::max_cols && gpu_experts_usable() && cache->holds(layer,active)) {
             routed_gpu(x,layer,routes,active,out,shared);
             return out;
         }

@@ -5,6 +5,7 @@ from array import array
 import hashlib
 import json
 import math
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -30,14 +31,15 @@ def score(logits, ids):
     return dict(n_vocab=width, n_scored=len(losses), mean_nll=mean, perplexity=math.exp(mean),
                 correct=sum(a==b for a,b in zip(ids[1:],greedy)),greedy=greedy,losses=losses)
 
-def evaluate(prefix,text,expected,mode):
-    ids=list(map(int,subprocess.check_output([*prefix,'encode','0'+text]).split()))
+def evaluate(engine,extra,model,text,expected,mode):
+    # (the tokenizer needs neither the options nor the overlay)
+    ids=list(map(int,subprocess.check_output([*engine,*model,'encode','0'+text]).split()))
     if expected is not None and ids!=expected:
         raise ValueError('tokenizers produced different IDs')
     if not 2<=len(ids)<=513:
         raise ValueError('supply text containing 2 to 513 tokens')
     start=time.monotonic()
-    raw=subprocess.check_output([*prefix,mode,*map(str,ids[:-1])])
+    raw=subprocess.check_output([*engine,*extra,*model,mode,*map(str,ids[:-1])])
     elapsed=time.monotonic()-start
     logits=array('f')
     logits.frombytes(raw)
@@ -52,15 +54,18 @@ def main():
     choice=parser.add_mutually_exclusive_group(required=True)
     choice.add_argument('--candidate',nargs='+')
     choice.add_argument('--overlay')
+    parser.add_argument('--reference-overlay',help='compare two overlays over the same shards')
+    parser.add_argument('--options',default='',help='engine options for both, such as "--gpu-layers --cache-mib 2560"')
     parser.add_argument('--engine',type=Path,default=Path(__file__).resolve().parents[1]/'build/buddy-engine')
     parser.add_argument('--mode',choices=['batch','forward'],default='batch')
     args=parser.parse_args()
     text=args.text.read_bytes().decode('utf-8')
-    base=[args.engine,'--shards',str(len(args.reference)),*args.reference]
-    other=([args.engine,'--overlay',args.overlay,*base[1:]] if args.overlay else
-           [args.engine,'--shards',str(len(args.candidate)),*args.candidate])
-    ids,reference=evaluate(base,text,None,args.mode)
-    _,candidate=evaluate(other,text,ids,args.mode)
+    engine=[args.engine]
+    options=shlex.split(args.options)
+    shards=lambda files: ['--shards',str(len(files)),*files]
+    over=lambda file: [*options,'--overlay',file] if file else options
+    ids,reference=evaluate(engine,over(args.reference_overlay),shards(args.reference),text,None,args.mode)
+    _,candidate=evaluate(engine,over(args.overlay),shards(args.candidate or args.reference),text,ids,args.mode)
     if reference['n_vocab']!=candidate['n_vocab']:
         raise ValueError('vocabulary size mismatch')
     agree=sum(a==b for a,b in zip(reference['greedy'],candidate['greedy']))

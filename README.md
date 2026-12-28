@@ -116,12 +116,13 @@ only, needs the module from `dsp/build.sh`).
 | `BUDDY_PROMPT_TILE=32` | Experimental 32-token GPU prompt projections. Uses grouped experts and the default K-quant lane counts. |
 | `BUDDY_DELTA_BLOCK=8` | Experimental GPU recurrence for eight prompt tokens at a time. Works with or without prompt tiling. |
 | `BUDDY_ATTN_VEC=1` | Read four query floats together in GPU prompt attention. Works with 8 and 32 columns. |
-| `BUDDY_PROMPT_CPU=1` | Reuse the chunk's rotary tables and expert inputs. Quantize grouped expert inputs with NEON on ARM64 dot-product builds. |
+| `BUDDY_PROMPT_CPU=1` | Reuse the chunk's rotary tables and expert inputs. |
 | `BUDDY_DRAFT_GROUP=8` | With GPU layers and MTP, submit eight prompt observations together in order. |
 | `BUDDY_Q5_PAIRS=1` | With `BUDDY_PROMPT_TILE=32`, store even and odd Q5_K groups separately in shared memory. |
 | `BUDDY_TIMINGS_LOG=FILE` | Append prompt timings, prefix comparisons and writing intervals of about 3 s. Prompt CPU fields sum to prompt wall time less GPU fence waits. Writing times can overlap. |
 | `BUDDY_WRITE_WINDOW=8` | Show writing speed over about 8 s instead of 2 s in the status file. Only affects the display. |
 | `BUDDY_KEEP_TOOLS=1` | Keep the exact tokens of a completed tool call when the next request returns the same structured turn with a linked tool result. This can change the next answer compared with encoding the rendered text again. |
+| `BUDDY_CACHE_SPLIT=N` | With an overlay whose experts have two sizes, give the larger ones N percent of the cache (0: one slot size for all). By default both are cached in the same proportion. |
 | `BUDDY_SKIN_LIMIT` | The temperature to pause at, 45 to 55 °C (53 by default) |
 | `BUDDY_THINK=1` | Let the model think before it answers, when a request doesn't say |
 | `BUDDY_SYSTEM_CACHE_DIR` | Keep what was read of system prompts in this folder, so the next start doesn't read them again. The files hold those prompts unencrypted |
@@ -156,6 +157,9 @@ build/gpu_prompt_tile
 build/gpu_delta_block
 build/gpu_attn_prompt
 ```
+
+`build/gpu_overlay_test "$FIRST" "$SECOND" experts.bme`, built by `tests/check.sh`, compares the routed experts' GPU
+paths with the CPU path on an overlay's own weights. It needs less than 700 MB of memory.
 
 Check the CPU expert inputs and prompt time accounting separately.
 

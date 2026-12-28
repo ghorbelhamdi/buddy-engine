@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/cache.hpp"
 #include <numeric>
+#include <set>
 #include <cstdlib>
 using namespace buddy;
 static void check(ExpertCache& cache,const Model& model,int layer,std::vector<int> ids,size_t width=1) {
@@ -82,6 +83,41 @@ int main(int argc,char** argv) try {
         c.release_all(a.slots);
         check(c,m,0,{4,0,1,2});
         require(c.misses==5 && c.hits==7,"wrong acquisition counters");
+    }
+    {   // experts of two sizes: a pool of slots for each, from a budget that holds a whole layer
+        ExpertCache c(m,256u<<20,4);
+        std::set<size_t> sizes;
+        for(int key=0;key<40*256;key++) {
+            size_t n=0;
+            for(int part=0;part<3;part++) n+=c.ref(key/256,part,key%256).padded();
+            sizes.insert(n);
+        }
+        std::vector<int> all(256),back(256);
+        std::iota(all.begin(),all.end(),0);
+        std::iota(back.rbegin(),back.rend(),0);
+        if(sizes.size()==2) {
+            require(c.holds_a_layer() && c.reserved()<=256u<<20 && c.capacity()>(256u<<20)/ *sizes.rbegin(),"two slot sizes gain nothing");
+            for(int layer:{0,1,39,0,17}) {check(c,m,layer,all,4); check(c,m,layer,back);}
+            const auto before=c.misses;
+            check(c,m,17,all);
+            require(c.misses==before,"a layer that was just read is not cached");
+            // the GPU path's acquisition with predictions pending, and what a failed step leaves
+            require(c.prefetch_ids(5,all,256)>0,"nothing predicted");
+            auto a=c.acquire_start(5,back);
+            c.acquire_finish(a);
+            for(size_t i=0;i<back.size();i++) {
+                const auto at=c.addresses(a.slots[i]);
+                for(size_t part=0;part<3;part++) {
+                    const auto& r=c.ref(5,int(part),back[i]);
+                    require(!std::memcmp(at[part],r.tensor->file->bytes.data()+r.offset,r.bytes),"acquired expert");
+                }
+            }
+            c.release_all(a.slots);
+            c.broken();
+            c.recover();
+            check(c,m,5,all,4);
+            c.report(std::cout);
+        }
     }
     bool refused=false;
     try { ExpertCache small(m,1,2); } catch(const std::runtime_error&) {refused=true;}

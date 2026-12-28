@@ -119,7 +119,7 @@ int main(int argc, char** argv) try {
     if(gpu_layers) {
         auto t0=std::chrono::steady_clock::now();
         // (a prompt chunk holds up to all 256 experts of a layer)
-        require(cache->capacity()>=256,"--gpu-layers needs a cache of at least 256 experts (--cache-mib 256)");
+        require(cache->holds_a_layer(),"--gpu-layers needs a cache of at least 256 experts (--cache-mib 256)");
         gpu_layer_path=std::make_unique<GpuLayers>(*cache->gpu(),m);
         std::cerr<<"gpu layers: "<<gpu_layer_path->weight_bytes/1048576<<" MiB of weights uploaded in "
                  <<std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count()<<" s\n";

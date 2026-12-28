@@ -7,9 +7,13 @@
 // order (moe_down_sw). Same integer arithmetic as the CPU packed path (int8 activations per 64, 2-bit codes);
 // only float summation order differs. The kernels read the 2-bit blocks in place: the codes are masked straight into
 // packed int8 dot products with the int8 inputs (no unpacked copy), and the lanes of a row combine in shared memory.
+// Experts in the smaller encodings (FORMAT.md) have kernels of their own (moe_*_row), one pipeline an encoding, over
+// the same bindings. Weights stored for rotated inputs get them: x is rotated here before it is quantized (columns
+// c + max_cols of the inputs), h on the GPU (moe_quant_rotate).
 #include "packed.hpp"
 #include <chrono>
 #include <dlfcn.h>
+#include <map>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -31,17 +35,56 @@ namespace spv {
 #include "spv_moe_quant.inc"
 #include "spv_moe_down_one.inc"
 #include "spv_moe_sum.inc"
+#include "spv_moe_quant_rotate.inc"
+#include "spv_moe_gate_up_plane2.inc"
+#include "spv_moe_gate_up_plane2_pair.inc"
+#include "spv_moe_down_plane2.inc"
+#include "spv_moe_down_plane2_pair.inc"
+#include "spv_moe_gate_up_group_plane2.inc"
+#include "spv_moe_down_group_plane2.inc"
+#include "spv_moe_gate_up_trit.inc"
+#include "spv_moe_gate_up_trit_pair.inc"
+#include "spv_moe_down_trit.inc"
+#include "spv_moe_down_trit_pair.inc"
+#include "spv_moe_gate_up_group_trit.inc"
+#include "spv_moe_down_group_trit.inc"
+#include "spv_moe_gate_up_five.inc"
+#include "spv_moe_gate_up_five_pair.inc"
+#include "spv_moe_down_five.inc"
+#include "spv_moe_down_five_pair.inc"
+#include "spv_moe_gate_up_group_five.inc"
+#include "spv_moe_down_group_five.inc"
 }
+// The kernels of an encoding other than block2.
+struct ExpertKernels {
+    using Code = std::span<const uint32_t>;
+    Code gate_up, gate_up_pair, down, down_pair, gate_up_group, down_group;   // (group: prompts)
+    static ExpertKernels of(uint32_t encoding) {
+#define BUDDY_KERNELS(e) return {spv::spv_moe_gate_up_##e, spv::spv_moe_gate_up_##e##_pair, spv::spv_moe_down_##e, spv::spv_moe_down_##e##_pair, \
+        spv::spv_moe_gate_up_group_##e, spv::spv_moe_down_group_##e};
+        if (encoding == plane2) BUDDY_KERNELS(plane2)
+        if (encoding == trit) BUDDY_KERNELS(trit)
+        if (encoding == five) BUDDY_KERNELS(five)
+#undef BUDDY_KERNELS
+        throw std::runtime_error("gpu experts: no kernels for this expert encoding");
+    }
+};
 
 class GpuExperts {
 public:
     // up to 8 columns (a prompt batch: 8 routed experts each, one dispatch a route) or 2 (a decode step, where a
     // column pair sharing an expert is folded into one dispatch)
     static constexpr size_t max_slots = 64, max_cols = 8, rows = 512, cols = 2048, drows = 2048;
-    struct Route { size_t chunk; size_t gate, up, down; uint32_t col; float coeff; };   // byte offsets in the chunk
+    // byte offsets in the chunk; the types of gate and up (one for both) and of down, as in the overlay
+    struct Route { size_t chunk; size_t gate, up, down; uint32_t col; float coeff; uint32_t type = block2, down_type = block2; };
+    // Cache slots of one size. Slots are numbered through the pools in order.
+    struct Pool { size_t count, stride; };
+    static bool turned(uint32_t type) { return type & rotated_inputs; }
 
 private:
     friend class GpuLayers;   // shares this device, its loader and its buffers (src/gpu_layers.hpp)
+    friend class ExpertChunks;   // (src/gpu_expert_chunks.hpp)
+    friend struct ExpertSubmit;   // (tests/gpu_overlay_test.cpp)
     void* lib = nullptr;
 #define VKFN(name) PFN_vk##name name = nullptr;
 #define VK_FUNCTIONS(X) X(CreateInstance) X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) \
@@ -60,14 +103,24 @@ private:
     VkPhysicalDeviceMemoryProperties memory{};
     struct Buffer { VkBuffer buffer{}; VkDeviceMemory mem{}; uint8_t* data = nullptr; size_t size = 0; };
     struct Pipe { VkDescriptorSetLayout layout{}; VkPipelineLayout pl{}; VkPipeline pipe{}; VkDescriptorSet set{}; };
-    std::vector<Buffer> chunks;
-    size_t slots_per_chunk = 0, stride = 0, count = 0;
+    std::vector<Buffer> chunks;   // the first pool's, then the second's
+    std::vector<Pool> pools;
+    static size_t per_chunk(const Pool& p) { return std::max<size_t>(1, (128u << 20) / p.stride); }
+    static size_t chunks_of(const Pool& p) { return (p.count + per_chunk(p) - 1) / per_chunk(p); }
     std::mutex chunk_lock;
     Buffer table, table_b, xq, xs, xsum, h, hq, hs, hsum, spans, y, parts;
     // One dispatch per routed slot with its cache chunk at a single binding: a shader that may read any of 16 slot
     // bindings ran 3x slower (gate/up 452 vs 185 us for 8 experts). Sets per slot; the chunk binding is rewritten per
     // layer. gate_a over `table` (first submission, fused use), gate_b over `table_b` (second submission).
     Pipe gate_up, quant, down, sum;
+    // The pipelines of each encoding in use: alone, and for a slot with a partner. block2's are gate_up and down.
+    struct Variant { std::array<VkPipeline, 2> gate_up{}, down{}; uint32_t gate_groups = 0, down_groups = 0; };
+    std::map<uint32_t, Variant> variants;
+    Pipe quant_turned;                          // moe_quant_rotate, for down weights stored for rotated inputs
+    std::vector<int8_t> signs;                  // of the rotation of x
+    std::array<uint32_t, 16> h_signs{};         // and of h, a bit each
+    std::array<uint32_t, max_slots> route_type{}, route_down{};
+    bool h_turned = false;                      // this step's downs take rotated inputs
     std::array<VkDescriptorSet, max_slots> gate_a{}, gate_b{}, down_set{};
     // fused two-column steps: a slot whose expert is also routed for the other column computes that slot too
     // (partner), and the partner's own dispatches are skipped (folded); the weights are fetched once
@@ -102,7 +155,9 @@ private:
             if (fence) DestroyFence(device, fence, nullptr);
             if (cpool) DestroyCommandPool(device, cpool, nullptr);
             if (pool) DestroyDescriptorPool(device, pool, nullptr);
-            destroy(gate_up); destroy(quant); destroy(down); destroy(sum);
+            for (auto& [e, v] : variants) if (e != block2)
+                for (auto p : {v.gate_up[0], v.gate_up[1], v.down[0], v.down[1]}) if (p) DestroyPipeline(device, p, nullptr);
+            destroy(gate_up); destroy(quant); destroy(quant_turned); destroy(down); destroy(sum);
             for (auto& b : chunks) destroy(b);
             for (auto b : {&table, &table_b, &xq, &xs, &xsum, &h, &hq, &hs, &hsum, &spans, &y, &parts}) destroy(*b);
             DestroyDevice(device, nullptr);
@@ -150,10 +205,20 @@ private:
         b.data = static_cast<uint8_t*>(p);
         return b;
     }
-    Pipe pipeline(std::span<const uint32_t> code, uint32_t fixed, bool slot_bindings, uint32_t push) {
-        Pipe p;
+    VkPipeline compile(std::span<const uint32_t> code, VkPipelineLayout pl) {
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; smi.codeSize = code.size_bytes(); smi.pCode = code.data();
         VkShaderModule sm; check(CreateShaderModule(device, &smi, nullptr, &sm), "gpu experts: shader");
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
+        cpi.layout = pl;
+        VkPipeline pipe{};
+        VkResult r = CreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
+        DestroyShaderModule(device, sm, nullptr);
+        check(r, "gpu experts: pipeline");
+        return pipe;
+    }
+    Pipe pipeline(std::span<const uint32_t> code, uint32_t fixed, bool slot_bindings, uint32_t push) {
+        Pipe p;
         std::vector<VkDescriptorSetLayoutBinding> b;
         for (uint32_t i = 0; i < fixed; i++) b.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         if (slot_bindings) for (uint32_t i = 0; i < max_slots; i++) b.push_back({8 + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
@@ -163,11 +228,7 @@ private:
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 1; pli.pSetLayouts = &p.layout;
         pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
         check(CreatePipelineLayout(device, &pli, nullptr, &p.pl), "gpu experts: pipeline layout");
-        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-        cpi.layout = p.pl;
-        check(CreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &p.pipe), "gpu experts: pipeline");
-        DestroyShaderModule(device, sm, nullptr);
+        p.pipe = compile(code, p.pl);
         VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; dai.descriptorPool = pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &p.layout;
         check(AllocateDescriptorSets(device, &dai, &p.set), "gpu experts: descriptor set");
         return p;
@@ -238,9 +299,10 @@ public:
     uint64_t submits = 0;
     double gpu_wait_seconds = 0;
 
-    // slot_count slots of slot_stride bytes for the expert cache, in chunks of at most 128 MiB.
-    GpuExperts(size_t slot_count, size_t slot_stride) : stride(slot_stride), count(slot_count) {
-        require(stride && stride <= (128u << 20) && count, "gpu experts: invalid cache dimensions");
+    // Slots for the expert cache, in chunks of at most 128 MiB of one slot size.
+    explicit GpuExperts(std::vector<Pool> slot_pools) : pools(std::move(slot_pools)) {
+        require(!pools.empty(), "gpu experts: invalid cache dimensions");
+        for (auto& p : pools) require(p.stride && p.stride <= (128u << 20) && p.count, "gpu experts: invalid cache dimensions");
 #ifdef __ANDROID__
         lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);   // the system loader (vendor driver), never Termux's Mesa
 #else
@@ -281,14 +343,16 @@ public:
         check(CreateDevice(physical, &dci, nullptr, &device), "gpu experts: device");
         GetDeviceQueue(device, family, 0, &queue);
         GetPhysicalDeviceMemoryProperties(physical, &memory);
-        slots_per_chunk = std::max<size_t>(1, (128u << 20) / stride);
-        chunks.resize((count + slots_per_chunk - 1) / slots_per_chunk);
-        table = make(max_slots * 4 * 8); table_b = make(max_slots * 4 * 8); xq = make(max_cols * cols); xs = make(max_cols * cols / 64 * 4); xsum = make(max_cols * cols / 64 * 4);
+        size_t n_chunks = 0;
+        for (auto& p : pools) n_chunks += chunks_of(p);
+        chunks.resize(n_chunks);
+        // inputs: columns 0 .. max_cols - 1 as they are, then the same ones rotated
+        table = make(max_slots * 4 * 8); table_b = make(max_slots * 4 * 8); xq = make(2 * max_cols * cols); xs = make(2 * max_cols * cols / 64 * 4); xsum = make(2 * max_cols * cols / 64 * 4);
         h = make(max_slots * rows * 4); hq = make(max_slots * rows); hs = make(max_slots * rows / 64 * 4); hsum = make(max_slots * rows / 64 * 4);
         spans = make(max_cols * 2 * 4); y = make(max_cols * drows * 4);
         parts = make(max_slots * drows * 4);
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (3 * max_slots + 4) * 8};
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 3 * max_slots + 4; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (3 * max_slots + 16) * 8};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 3 * max_slots + 16; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
         check(CreateDescriptorPool(device, &dpi, nullptr, &pool), "gpu experts: pool");
         // lanes per row of the two expert kernels (BUDDY_MOE_LPR="<gate/up>,<down>"; measured on Adreno 750)
         if (const char* v = getenv("BUDDY_MOE_LPR")) { unsigned a = 0, b = 0; if (std::sscanf(v, "%u,%u", &a, &b) == 2) { lpr_gate = a; lpr_down = b; } }
@@ -301,6 +365,7 @@ public:
         down = pipeline(lpr_down == 8 ? Code(spv::spv_moe_down_one_8) : lpr_down == 4 ? Code(spv::spv_moe_down_one_4) : lpr_down == 2 ? Code(spv::spv_moe_down_one_2)
                         : Code(spv::spv_moe_down_one_1), 8, false, 16);
         sum = pipeline(spv::spv_moe_sum, 4, false, 8);
+        variants[block2] = {{gate_up.pipe, gate_up.pipe}, {down.pipe, down.pipe}, uint32_t(rows / (64 / lpr_gate)), uint32_t(drows / (64 / lpr_down))};
         bind(quant, {&h, &hq, &hs, &hsum}, nullptr);
         bind(sum, {&table, &spans, &parts, &y}, nullptr);
         auto alloc = [&](Pipe& p) {
@@ -325,13 +390,45 @@ public:
     }
     GpuExperts(const GpuExperts&) = delete;
     ~GpuExperts() { cleanup(); }
+    // The signs of the input rotation, for x (2048) and h (512). Before support() of a type that needs them.
+    void rotation(std::span<const int8_t> wide, std::span<const int8_t> narrow) {
+        require(wide.size() == cols && narrow.size() == rows, "gpu experts: rotation signs");
+        signs.assign(wide.begin(), wide.end());
+        h_signs.fill(0);
+        for (size_t i = 0; i < rows; i++) if (narrow[i] < 0) h_signs[i / 32] |= 1u << (i % 32);
+    }
+    // Get the kernels for experts of these types ready, or say why they can't run here.
+    void support(uint32_t gate_type, uint32_t down_type) {
+        for (uint32_t type : {gate_type, down_type}) {
+            const uint32_t e = type & ~rotated_inputs;
+            require(e == block2 || e == plane2 || e == trit || e == five, "--gpu-experts needs experts in one of the encodings the GPU reads (an overlay of 2-bit, ternary or five-level experts)");
+            require(!turned(type) || ((e == trit || e == five) && !signs.empty()), "gpu experts: rotated weights without their signs");
+            if (variants.contains(e)) continue;
+            const auto k = ExpertKernels::of(e);
+            auto& v = variants[e];
+            v.gate_up = {compile(k.gate_up, gate_up.pl), compile(k.gate_up_pair, gate_up.pl)};   // (4 lanes a row)
+            v.down = {compile(k.down, down.pl), compile(k.down_pair, down.pl)};                   // (2)
+            v.gate_groups = uint32_t(rows / 16); v.down_groups = uint32_t(drows / 32);
+        }
+        if (turned(down_type) && !quant_turned.pipe) {
+            quant_turned = pipeline(spv::spv_moe_quant_rotate, 4, false, 72);
+            bind(quant_turned, {&h, &hq, &hs, &hsum}, nullptr);
+        }
+    }
     // Host pointer of a cache slot; the chunk holding it is created on first use.
     uint8_t* slot(size_t index) {
         std::lock_guard guard(chunk_lock);
-        size_t c = index / slots_per_chunk;
-        require(index < count && c < chunks.size(), "gpu experts: slot outside the arena");
-        if (!chunks[c].data) chunks[c] = make(std::min(slots_per_chunk, count - c * slots_per_chunk) * stride);
-        return chunks[c].data + (index % slots_per_chunk) * stride;
+        size_t first = 0;
+        for (auto& p : pools) {
+            if (index < p.count) {
+                const size_t per = per_chunk(p), part = index / per;
+                auto& c = chunks.at(first + part);
+                if (!c.data) c = make(std::min(per, p.count - part * per) * p.stride);
+                return c.data + (index % per) * p.stride;
+            }
+            index -= p.count; first += chunks_of(p);
+        }
+        throw std::runtime_error("gpu experts: slot outside the arena");
     }
     // chunk and byte offset of a pointer returned by slot()
     std::pair<size_t, size_t> locate(const uint8_t* p) {
@@ -347,18 +444,20 @@ public:
     bool fill(std::span<const std::vector<float>> x, std::span<const Route> routes, std::span<const uint8_t> resident) {
         require(!pending && !started && x.size() >= 1 && x.size() <= max_cols && routes.size() >= 1 && routes.size() <= max_slots
                 && resident.size() == routes.size(), "gpu experts: bad submit");
-        auto* q8 = reinterpret_cast<int8_t*>(xq.data);
-        auto* sc = reinterpret_cast<float*>(xs.data);
-        auto* sm = reinterpret_cast<int32_t*>(xsum.data);
-        const size_t blocks = cols / 64;
+        std::array<uint8_t, max_cols> plain{}, rotated{};   // what the routes of a column read
+        for (size_t s = 0; s < routes.size(); s++) {
+            const auto& r = routes[s];
+            require(r.col < x.size(), "gpu experts: invalid column");
+            require(variants.contains(r.type & ~rotated_inputs) && variants.contains(r.down_type & ~rotated_inputs), "gpu experts: expert type not prepared");
+            route_type[s] = r.type; route_down[s] = r.down_type;
+            (turned(r.type) ? rotated : plain)[r.col] = 1;
+            require(turned(r.down_type) == turned(routes[0].down_type), "gpu experts: down weights in two bases");
+        }
+        h_turned = turned(routes[0].down_type);
         for (size_t c = 0; c < x.size(); c++) {
             require(x[c].size() == cols, "gpu experts: input width");
-            for (size_t b = 0; b < blocks; b++) {
-                auto a = packed::quantize(std::span<const float, 64>(x[c].data() + 64 * b, 64));
-                int s = 0;
-                for (int i = 0; i < 64; i++) { q8[c * cols + b * 64 + i] = a.q[i]; s += a.q[i]; }
-                sc[c * blocks + b] = a.scale; sm[c * blocks + b] = s;
-            }
+            if (plain[c]) quantize(x[c], c, xq, xs, xsum);
+            if (rotated[c]) rotate_quantize(x[c], c + max_cols, xq, xs, xsum);
         }
         auto* t = reinterpret_cast<uint32_t*>(table.data);     // first submission: slots not resident are skipped
         auto* t2 = reinterpret_cast<uint32_t*>(table_b.data);  // second submission (and down): resident slots skipped by gate_up
@@ -368,13 +467,12 @@ public:
         bool any_resident = false;
         for (size_t s = 0; s < routes.size(); s++) {
             const auto& r = routes[s];
-            require(r.col < x.size(), "gpu experts: invalid column");
             if (resident[s]) {
                 require(r.chunk < chunks.size() && chunks[r.chunk].buffer, "gpu experts: route chunk");
                 require(r.gate % 4 == 0 && r.up % 4 == 0 && r.down % 4 == 0, "gpu experts: unaligned expert");
                 slot_buffers[s] = chunks[r.chunk].buffer;
             }
-            uint32_t e[8] = {0, uint32_t(r.gate / 4), 0, uint32_t(r.up / 4), 0, uint32_t(r.down / 4), r.col, 0};
+            uint32_t e[8] = {0, uint32_t(r.gate / 4), 0, uint32_t(r.up / 4), 0, uint32_t(r.down / 4), turned(r.type) ? r.col + uint32_t(max_cols) : r.col, 0};
             std::memcpy(&e[7], &r.coeff, 4);
             std::memcpy(&t[s * 8], e, 32);
             std::memcpy(&t2[s * 8], e, 32);
@@ -390,6 +488,20 @@ public:
         n_routes = routes.size(); n_cols = x.size(); started = true;
         partner.fill(0xFFFFFFFFu); folded.fill(0);
         return any_resident;
+    }
+    // One column of expert inputs as the kernels read them: int8 by blocks of 64 in natural order, scale and sum of each.
+    static void quantize(std::span<const float> x, size_t column, Buffer& q, Buffer& scale, Buffer& sum) {
+        for (size_t b = 0; b < cols / 64; b++) {
+            const size_t i = column * (cols / 64) + b;
+            reinterpret_cast<float*>(scale.data)[i] = packed::quantize_sum(std::span<const float, 64>(x.data() + 64 * b, 64),
+                reinterpret_cast<int8_t*>(q.data) + 64 * i, reinterpret_cast<int32_t*>(sum.data)[i]);
+        }
+    }
+    void rotate_quantize(std::span<const float> x, size_t column, Buffer& q, Buffer& scale, Buffer& sum) const {
+        alignas(16) std::array<float, cols> v;
+        std::copy(x.begin(), x.end(), v.begin());
+        packed::rotate(v, signs);
+        quantize(v, column, q, scale, sum);
     }
     void weights(VkDescriptorSet set, uint32_t binding, VkBuffer chunk) {
         VkDescriptorBufferInfo info{chunk, 0, VK_WHOLE_SIZE};
@@ -407,18 +519,46 @@ public:
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         CmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    // gate/up + SwiGLU of the slots with want[s] (sets: gate_a or gate_b; their chunk bindings set by the caller)
-    void record_gate_up(VkCommandBuffer c, const std::array<VkDescriptorSet, max_slots>& sets, std::span<const uint8_t> want) {
-        CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, gate_up.pipe);
+    // One dispatch a slot with want[s] (sets: gate_a, gate_b or down_set; their chunk bindings set by the caller), the
+    // slots of one pipeline together.
+    void record_slots(VkCommandBuffer c, bool is_down, const std::array<VkDescriptorSet, max_slots>& sets, std::span<const uint8_t> want) {
+        const Pipe& base = is_down ? down : gate_up;
+        struct Item { VkPipeline pipe; uint32_t groups, slot; };
+        std::array<Item, max_slots> items;
+        size_t n = 0;
         for (uint32_t s = 0; s < want.size(); s++) {
-            if (!want[s]) continue;
-            if (folded[s]) continue;
-            uint32_t pa[4] = {uint32_t(rows), uint32_t(cols / 64), s, partner[s]};
-            CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, gate_up.pl, 0, 1, &sets[s], 0, nullptr);
-            CmdPushConstants(c, gate_up.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pa);
-            CmdDispatch(c, uint32_t(rows / (64 / lpr_gate)), 1, 1);
-            if (twice) CmdDispatch(c, uint32_t(rows / (64 / lpr_gate)), 1, 1);   // (measuring: the second run finds the weights in the caches)
+            if (!want[s] || folded[s]) continue;
+            const auto& v = variants.at((is_down ? route_down : route_type)[s] & ~rotated_inputs);
+            const bool pair = partner[s] != 0xFFFFFFFFu;
+            items[n++] = is_down ? Item{v.down[pair], v.down_groups, s} : Item{v.gate_up[pair], v.gate_groups, s};
         }
+        VkPipeline bound = VK_NULL_HANDLE;
+        for (size_t i = 0; i < n; i++) {
+            if (!items[i].pipe) continue;   // (done with an earlier one)
+            const VkPipeline pipe = items[i].pipe;
+            for (size_t k = i; k < n; k++) {
+                if (items[k].pipe != pipe) continue;
+                items[k].pipe = VK_NULL_HANDLE;
+                const uint32_t s = items[k].slot;
+                if (bound != pipe) CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, bound = pipe);
+                uint32_t push[4] = {uint32_t(is_down ? drows : rows), uint32_t((is_down ? rows : cols) / 64), s, partner[s]};
+                CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, base.pl, 0, 1, &sets[s], 0, nullptr);
+                CmdPushConstants(c, base.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push);
+                CmdDispatch(c, items[k].groups, 1, 1);
+                if (twice) CmdDispatch(c, items[k].groups, 1, 1);   // (measuring: the second run finds the weights in the caches)
+            }
+        }
+    }
+    // h (one row of 512 a route) as int8 blocks, rotated first when `turn`: `plain` and `rotating` have the same bindings
+    void record_quant(VkCommandBuffer c, const Pipe& plain, const Pipe& rotating, bool turn, uint32_t routes_count) const {
+        const Pipe& p = turn ? rotating : plain;
+        require(p.pipe != VK_NULL_HANDLE, "gpu experts: rotation not prepared");
+        struct { uint32_t rows, blocks; std::array<uint32_t, 16> signs; } push{uint32_t(rows), uint32_t(rows / 64), h_signs};
+        CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
+        CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, p.pl, 0, 1, &p.set, 0, nullptr);
+        CmdPushConstants(c, p.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, turn ? 72 : 8, &push);
+        if (turn) CmdDispatch(c, routes_count, 1, 1);
+        else CmdDispatch(c, uint32_t(rows / 64), routes_count, 1);
     }
     // BUDDY_EXPERT_TWICE=1 (measuring only): every gate/up and down dispatch runs twice, the results are the same
     bool twice = getenv("BUDDY_EXPERT_TWICE") != nullptr;
@@ -427,23 +567,12 @@ public:
     // want (optional): the routes whose down runs; with_sum false: no weighted sums (start_resident's first part)
     void record_rest(VkCommandBuffer c, size_t routes_count, size_t cols_count, const std::function<void(int)>& mark = {},
                      const std::vector<uint8_t>* want = nullptr, bool with_sum = true) {
-        uint32_t pq[2] = {uint32_t(rows), uint32_t(rows / 64)};
         barrier(c);
-        CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, quant.pipe);
-        CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, quant.pl, 0, 1, &quant.set, 0, nullptr);
-        CmdPushConstants(c, quant.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pq);
-        CmdDispatch(c, uint32_t(rows / 64), uint32_t(routes_count), 1);
+        record_quant(c, quant, quant_turned, h_turned, uint32_t(routes_count));   // (h itself is only read: a step with misses does this twice)
         if (mark) mark(1);
         barrier(c);
-        CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, down.pipe);
-        for (uint32_t s = 0; s < routes_count; s++) {
-            if (folded[s] || (want && !(*want)[s])) continue;
-            uint32_t pb[4] = {uint32_t(drows), uint32_t(rows / 64), s, partner[s]};
-            CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, down.pl, 0, 1, &down_set[s], 0, nullptr);
-            CmdPushConstants(c, down.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pb);
-            CmdDispatch(c, uint32_t(drows / (64 / lpr_down)), 1, 1);
-            if (twice) CmdDispatch(c, uint32_t(drows / (64 / lpr_down)), 1, 1);
-        }
+        if (want) record_slots(c, true, down_set, *want);
+        else { std::vector<uint8_t> all(routes_count, 1); record_slots(c, true, down_set, all); }
         if (mark) mark(2);
         if (!with_sum) return;
         barrier(c);
@@ -463,7 +592,7 @@ public:
         ResetCommandBuffer(cmd_first, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         BeginCommandBuffer(cmd_first, &bi);
-        record_gate_up(cmd_first, gate_a, resident);
+        record_slots(cmd_first, false, gate_a, resident);
         EndCommandBuffer(cmd_first);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd_first;
         check(QueueSubmit(queue, 1, &si, VK_NULL_HANDLE), "gpu experts: submit");
@@ -492,7 +621,7 @@ public:
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         BeginCommandBuffer(cmd, &bi);
         barrier(cmd);   // orders this submission after the first one's writes to h (same queue, earlier submission)
-        record_gate_up(cmd, gate_b, missing);
+        record_slots(cmd, false, gate_b, missing);
         record_rest(cmd, n_routes, n_cols);
         host_barrier(cmd);
         EndCommandBuffer(cmd);
@@ -521,14 +650,14 @@ public:
         if (split) {   // start_resident() ran the resident routes' gate/up: the others now, then the rest
             std::vector<uint8_t> missing(n_routes);
             for (size_t s = 0; s < n_routes; s++) missing[s] = !resident_now[s];
-            record_gate_up(c, gate_b, missing);
+            record_slots(c, false, gate_b, missing);
             split = false;
             if (mark) mark(0);
             record_rest(c, n_routes, n_cols, mark, &missing);   // (the resident routes' down ran in the first part)
             return;
         }
         std::vector<uint8_t> all(n_routes, 1);
-        record_gate_up(c, gate_a, all);
+        record_slots(c, false, gate_a, all);
         if (mark) mark(0);
         record_rest(c, n_routes, n_cols, mark);
     }
@@ -559,7 +688,7 @@ public:
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         BeginCommandBuffer(cmd_first, &bi);
         barrier(cmd_first);
-        record_gate_up(cmd_first, gate_a, resident_now);
+        record_slots(cmd_first, false, gate_a, resident_now);
         record_rest(cmd_first, n_routes, n_cols, {}, &resident_now, false);   // their h quantized and their down too
         EndCommandBuffer(cmd_first);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd_first;

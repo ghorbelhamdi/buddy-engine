@@ -171,6 +171,8 @@ larger than the header buffer. Full Q8_0/BF16 conversion is pending.
 python3 tests/quality.py "$FIXTURES"
 python3 tools/quality.py sample.txt --reference "$FIRST" "$SECOND" --candidate first.bme second.bme
 python3 tools/quality.py sample.txt --reference "$FIRST" "$SECOND" --overlay subset.bme
+python3 tools/quality.py sample.txt --reference "$FIRST" "$SECOND" --reference-overlay experts.bme --overlay smaller.bme \
+    --options "--gpu-layers --gguf-dot --cache-mib 2560 --readers 8"
 ```
 
 Use a fixed non-sensitive UTF-8 sample (2–513 tokens). The first token is
