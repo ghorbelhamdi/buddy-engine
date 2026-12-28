@@ -36,6 +36,19 @@ inline float dot(Input a,Input b) {
     for(;i<a.size();++i) sum+=a[i]*b[i];
     return sum;
 }
+// dot() of one row with four columns in one pass: the same sums, and a processor's multipliers stay busy.
+inline std::array<float,4> dot4(const std::array<const float*,4>& x,Input w) {
+    float s[4][8]={};
+    size_t i=0;
+    for(;i+8<=w.size();i+=8)
+        for(int c=0;c<4;c++) for(int j=0;j<8;++j) s[c][j]+=x[size_t(c)][i+j]*w[i+j];
+    std::array<float,4> sums;
+    for(size_t c=0;c<4;c++) {
+        sums[c]=std::accumulate(s[c],s[c]+8,0.f);
+        for(size_t k=i;k<w.size();++k) sums[c]+=x[c][k]*w[k];
+    }
+    return sums;
+}
 inline void norm(Output a,Input weights) {
     require(a.size()==weights.size(),"norm width");
     float inv=1.f/std::sqrt(dot(a,a)/a.size()+1e-6f);
@@ -131,7 +144,7 @@ inline Vec matvec(const Tensor& t,Input x,size_t expert=0) {
     return result;
 }
 
-// Decode each output row once for all query columns. This also applies
+// Decode the output rows for many query columns together. This also applies
 // to the subset of tokens routed to an expert, without an expanded weight copy.
 
 inline Batch project(const Tensor& t,const Batch& x,size_t expert=0) {
@@ -152,11 +165,22 @@ inline Batch project(const Tensor& t,const Batch& x,size_t expert=0) {
         packed_dispatch(t,inputs,outputs,expert);
         return result;
     }
+    // Sixteen decoded rows against 64 columns at a time, both within a core's cache: a prompt chunk's columns (8 MB for
+    // 1024) were read again for every row.
     auto compute=[&](size_t begin,size_t end) {
-        Vec w(t.dim[0]);
-        for(size_t r=begin;r<end;r++) {
-            decode(t,expert*rows+r,w);
-            for(size_t c=0;c<x.size();c++) result[c][r]=dot(x[c],w);
+        constexpr size_t rows_at_once=16,columns_at_once=64;
+        const size_t width=t.dim[0];
+        Vec decoded(rows_at_once*width);
+        for(size_t c0=0;c0<x.size();c0+=columns_at_once) for(size_t r0=begin;r0<end;r0+=rows_at_once) {
+            const size_t c1=std::min(x.size(),c0+columns_at_once),r1=std::min(end,r0+rows_at_once);
+            auto w=[&](size_t r) {return Output(decoded).subspan((r-r0)*width,width);};
+            for(size_t r=r0;r<r1;r++) decode(t,expert*rows+r,w(r));
+            size_t c=c0;
+            for(;c+4<=c1;c+=4) for(size_t r=r0;r<r1;r++) {
+                const auto y=dot4({x[c].data(),x[c+1].data(),x[c+2].data(),x[c+3].data()},w(r));
+                for(size_t k=0;k<4;k++) result[c+k][r]=y[k];
+            }
+            for(;c<c1;c++) for(size_t r=r0;r<r1;r++) result[c][r]=dot(x[c],w(r));
         }
     };
     if(!serial_rows && rows*t.dim[0]*x.size()>=2000000) {
