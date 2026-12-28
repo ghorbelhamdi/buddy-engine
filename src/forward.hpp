@@ -214,10 +214,10 @@ struct SparseKeys {
 class GpuLayers;
 // Ordinary batches still fit the eight-column expert path, including a chunk tail.
 inline constexpr size_t gpu_batch=8;
-// A writing step reads the last token and up to verify_columns-1 drafts. BUDDY_DRAFTS: how many at most (1 to 3).
-inline constexpr size_t verify_columns=4;
+// A writing step reads the last token and up to verify_columns-1 drafts. BUDDY_DRAFTS: how many at most (1 to 5, 3 without it).
+inline constexpr size_t verify_columns=6;
 inline size_t drafts_max() {
-    static const size_t n=[] {const char* v=getenv("BUDDY_DRAFTS"); return v?std::clamp<size_t>(size_t(std::atoi(v)),1,verify_columns-1):verify_columns-1;}();
+    static const size_t n=[] {const char* v=getenv("BUDDY_DRAFTS"); return v?std::clamp<size_t>(size_t(std::atoi(v)),1,verify_columns-1):size_t(3);}();
     return n;
 }
 inline const bool draft_group=[] {

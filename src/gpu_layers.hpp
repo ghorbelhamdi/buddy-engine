@@ -32,6 +32,12 @@ namespace spv {
 #include "spv_q5k_matvec4.inc"
 #include "spv_f32_matvec3.inc"
 #include "spv_f32_matvec4.inc"
+#include "spv_q4k_matvec5.inc"
+#include "spv_q5k_matvec5.inc"
+#include "spv_f32_matvec5.inc"
+#include "spv_q4k_matvec6.inc"
+#include "spv_q5k_matvec6.inc"
+#include "spv_f32_matvec6.inc"
 #include "spv_q4k_matvec8.inc"
 #include "spv_q4k_matvec4.inc"
 #include "spv_q5k_matvec8.inc"
@@ -85,7 +91,7 @@ private:
     GpuExperts& g;
     // Columns a recorded step can have: 1, 2 to max_drafts + 1 (a verification: the last token and its drafts), a prompt
     // batch of 8 and optionally one of 32.
-    static constexpr size_t max_drafts = verify_columns - 1, modes = 6;
+    static constexpr size_t max_drafts = verify_columns - 1, modes = verify_columns + 2;
     struct Kernel { VkDescriptorSetLayout layout{}; VkPipelineLayout pl{}; VkPipeline pipe{}; uint32_t bindings = 0, push = 0; };
     // a dispatch, or (k == nullptr) a buffer copy src -> dst
     struct Step { const Kernel* k; VkDescriptorSet set; std::array<uint32_t, 10> pc; uint32_t gx, gy; const Buffer* src = nullptr; const Buffer* dst = nullptr; uint32_t gz = 1; };
@@ -110,13 +116,13 @@ private:
     VkQueryPool stamps{};   // BUDDY_GPU_STAMPS=1: GPU time of each submission (start, after experts, end)
     Kernel k_mix_norm, k_q8, k_mix_mid, k_q4k, k_q5k, k_mix_combine, k_quant, k_conv, k_rec, k_residual, k_f32, k_topk,
         k_swiglu, k_prep, k_split, k_merge, k_combine, k_pairs, k_dsum, k_q4k2, k_q5k2, k_f322, k_q4kw, k_q5kw, k_iq, k_iscore, k_isel,
-        k_q4k3, k_q5k3, k_f323, k_q5k4, k_f324, k_q4k8, k_q5k8, k_f328, k_q88, k_q4k4, k_splith, k_prompt, k_tile4, k_tile5, k_tile5_short, k_tile8, k_tilef, k_conv8, k_rec8, k_finish;
+        k_q4k3, k_q5k3, k_f323, k_q5k4, k_f324, k_q4k8, k_q5k8, k_f328, k_q88, k_q4k4, k_splith, k_q4k5, k_q5k5, k_f325, k_q4k6, k_q5k6, k_f326, k_prompt, k_tile4, k_tile5, k_tile5_short, k_tile8, k_tilef, k_conv8, k_rec8, k_finish;
     // Columns of a prompt batch: every one a real token, all kept (no draft column, no scratch state). The weights are
     // read once for all of them, which is what makes reading a prompt faster than writing.
     const uint32_t MC = uint32_t(gpu_chunk_batch);
-    static size_t mode(size_t C) { return C <= verify_columns ? C - 1 : C == gpu_batch ? 4 : 5; }
+    static size_t mode(size_t C) { return C <= verify_columns ? C - 1 : C == gpu_batch ? verify_columns : verify_columns + 1; }
     static bool verifies(size_t C) { return C >= 2 && C <= verify_columns; }
-    const Kernel& f32_kernel(uint32_t C) const { return C > gpu_batch ? k_tilef : C == gpu_batch ? k_f328 : C == 4 ? k_f324 : C == 3 ? k_f323 : C == 2 ? k_f322 : k_f32; }
+    const Kernel& f32_kernel(uint32_t C) const { return C > gpu_batch ? k_tilef : C == gpu_batch ? k_f328 : C == 6 ? k_f326 : C == 5 ? k_f325 : C == 4 ? k_f324 : C == 3 ? k_f323 : C == 2 ? k_f322 : k_f32; }
     VkDescriptorSet combine_set{}, chunk_combine{};
     Buffer CY;   // routed sums for a tile (g.y holds eight columns)
     Buffer& chunk_y() { return MC > gpu_batch ? CY : g.y; }
@@ -266,8 +272,8 @@ private:
             // 1 column: inputs staged in shared memory up to 4096 columns, read through the caches beyond (the staging
             // array is sized for 4096: larger shared memory cut occupancy by half); 2 columns: always through the caches
             const bool wide = cols > 4096;
-            const Kernel& k = t.type == 12 ? (C == gpu_batch ? k_q4k8 : C == 4 ? k_q4k4 : C == 3 ? k_q4k3 : C == 2 ? k_q4k2 : wide ? k_q4kw : k_q4k)
-                                           : (C == gpu_batch ? k_q5k8 : C == 4 ? k_q5k4 : C == 3 ? k_q5k3 : C == 2 ? k_q5k2 : wide ? k_q5kw : k_q5k);
+            const Kernel& k = t.type == 12 ? (C == gpu_batch ? k_q4k8 : C == 6 ? k_q4k6 : C == 5 ? k_q4k5 : C == 4 ? k_q4k4 : C == 3 ? k_q4k3 : C == 2 ? k_q4k2 : wide ? k_q4kw : k_q4k)
+                                           : (C == gpu_batch ? k_q5k8 : C == 6 ? k_q5k6 : C == 5 ? k_q5k5 : C == 4 ? k_q5k4 : C == 3 ? k_q5k3 : C == 2 ? k_q5k2 : wide ? k_q5kw : k_q5k);
             // Q4_K with 8 columns in one kernel ran 11x slower than with 2 while its column loops were not unrolled
             // (the running sums went to memory); unrolled, one 8-column run takes 528 us against 2 x 286 for groups of
             // 4. BUDDY_Q4K_COLS=2 or 4: the batch's columns in groups of that many, each at its column offset.
@@ -427,7 +433,7 @@ private:
                 auto b = g.make(n * row_bytes); std::memcpy(b.data, out.data.data() + r0 * row_bytes, n * row_bytes); return b;
             });
             if (logit_parts.size() <= c) { logit_parts.push_back(zeros(verify_columns * n * 4)); part_rows.push_back(n); }
-            S.push_back({C == 4 ? &k_q4k4 : C == 3 ? &k_q4k3 : C == 2 ? &k_q4k2 : &k_q4k, set(k_q4k, {&w, &XQ, &XS, &XSUM, &logit_parts[c]}), {uint32_t(n), 8, k_lanes(8), C, uint32_t(n)}, uint32_t((n + 64 / k_lanes(8) - 1) / (64 / k_lanes(8))), 1});
+            S.push_back({C == 6 ? &k_q4k6 : C == 5 ? &k_q4k5 : C == 4 ? &k_q4k4 : C == 3 ? &k_q4k3 : C == 2 ? &k_q4k2 : &k_q4k, set(k_q4k, {&w, &XQ, &XS, &XSUM, &logit_parts[c]}), {uint32_t(n), 8, k_lanes(8), C, uint32_t(n)}, uint32_t((n + 64 / k_lanes(8) - 1) / (64 / k_lanes(8))), 1});
         }
     }
 
@@ -578,13 +584,15 @@ public:
     double wait_seconds = 0;
 
     GpuLayers(GpuExperts& gpu, const Model& m) : g(gpu) {
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40 * 360 * 10};   // (up to six step lists a layer)
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 40 * 360; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40 * 480 * 10};   // (up to eight step lists a layer)
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 40 * 480; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
         g.check(g.CreateDescriptorPool(g.device, &dpi, nullptr, &pool), "gpu layers: pool");
         k_mix_norm = kernel(spv::spv_mix_norm, 6, 4); k_q8 = kernel(spv::spv_q8_0_matvec, 4, 24); k_mix_mid = kernel(spv::spv_mix_mid, 5, 8);
         k_q4k = kernel(spv::spv_q4k_matvec, 5, 36); k_q5k = kernel(spv::spv_q5k_matvec, 5, 36);
         k_q4k3 = kernel(spv::spv_q4k_matvec3, 5, 36); k_q5k3 = kernel(spv::spv_q5k_matvec3, 5, 36); k_f323 = kernel(spv::spv_f32_matvec3, 3, 12);
         k_q5k4 = kernel(spv::spv_q5k_matvec4, 5, 36); k_f324 = kernel(spv::spv_f32_matvec4, 3, 12);
+        if (drafts_max() >= 4) { k_q4k5 = kernel(spv::spv_q4k_matvec5, 5, 36); k_q5k5 = kernel(spv::spv_q5k_matvec5, 5, 36); k_f325 = kernel(spv::spv_f32_matvec5, 3, 12); }
+        if (drafts_max() >= 5) { k_q4k6 = kernel(spv::spv_q4k_matvec6, 5, 36); k_q5k6 = kernel(spv::spv_q5k_matvec6, 5, 36); k_f326 = kernel(spv::spv_f32_matvec6, 3, 12); }
         k_q4k2 = kernel(spv::spv_q4k_matvec2, 5, 36); k_q5k2 = kernel(spv::spv_q5k_matvec2, 5, 36); k_f322 = kernel(spv::spv_f32_matvec2, 3, 12);
         k_q4k8 = kernel(spv::spv_q4k_matvec8, 5, 36); k_q5k8 = kernel(spv::spv_q5k_matvec8, 5, 36); k_f328 = kernel(spv::spv_f32_matvec8, 3, 12);
         k_q88 = kernel(spv::spv_q8_0_matvec8, 4, 24); k_q4k4 = kernel(spv::spv_q4k_matvec4, 5, 36);
@@ -677,7 +685,7 @@ public:
                      {&k_q5k, "q5k"}, {&k_q5k2, "q5k"}, {&k_q5k8, "q5k"}, {&k_q4k4, "q4k"}, {&k_q5kw, "q5k wide"}, {&k_mix_combine, "mix_combine"},
                      {&k_conv8, "delta_conv8"}, {&k_rec8, "delta_rec8"}, {&k_finish, "delta_finish"},
                      {&k_quant, "quant"}, {&k_conv, "delta_conv"}, {&k_rec, "delta_rec"}, {&k_residual, "residual"}, {&k_f32, "f32"},
-                     {&k_f322, "f32"}, {&k_f328, "f32"}, {&k_q4k3, "q4k"}, {&k_q5k3, "q5k"}, {&k_f323, "f32"}, {&k_q5k4, "q5k"}, {&k_f324, "f32"}, {&k_topk, "router_topk"}, {&k_swiglu, "swiglu"}, {&k_prep, "attn_prep"},
+                     {&k_f322, "f32"}, {&k_f328, "f32"}, {&k_q4k3, "q4k"}, {&k_q5k3, "q5k"}, {&k_f323, "f32"}, {&k_q5k4, "q5k"}, {&k_f324, "f32"}, {&k_q4k5, "q4k"}, {&k_q5k5, "q5k"}, {&k_f325, "f32"}, {&k_q4k6, "q4k"}, {&k_q5k6, "q5k"}, {&k_f326, "f32"}, {&k_topk, "router_topk"}, {&k_swiglu, "swiglu"}, {&k_prep, "attn_prep"},
                      {&k_split, "attn_split"}, {&k_splith, "attn_split"}, {&k_prompt, "attn_split"}, {&k_merge, "attn_merge"}, {&k_iq, "idx_q"}, {&k_iscore, "idx_score"}, {&k_isel, "idx_select"}})
                 kernel_names[k] = name;
             VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = 3 + detail_max;

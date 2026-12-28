@@ -10,8 +10,8 @@ done
 glslangValidator -V --target-env vulkan1.3 -DNC=2 -DXGLOBAL --vn spv_q4k_matvec2 shaders/q4k_matvec.comp -o src/spv_q4k_matvec2.inc >/dev/null
 glslangValidator -V --target-env vulkan1.3 -DNC=2 -DXGLOBAL --vn spv_q5k_matvec2 shaders/q5k_matvec.comp -o src/spv_q5k_matvec2.inc >/dev/null
 glslangValidator -V --target-env vulkan1.3 -DNC=2 --vn spv_f32_matvec2 shaders/f32_matvec.comp -o src/spv_f32_matvec2.inc >/dev/null
-# three and four columns: a token and two or three drafts
-for n in 3 4; do
+# three to six columns: a token and two to five drafts
+for n in 3 4 5 6; do
     glslangValidator -V --target-env vulkan1.3 -DNC=$n -DXGLOBAL --vn spv_q4k_matvec$n shaders/q4k_matvec.comp -o src/spv_q4k_matvec$n.inc >/dev/null
     glslangValidator -V --target-env vulkan1.3 -DNC=$n -DXGLOBAL --vn spv_q5k_matvec$n shaders/q5k_matvec.comp -o src/spv_q5k_matvec$n.inc >/dev/null
     glslangValidator -V --target-env vulkan1.3 -DNC=$n --vn spv_f32_matvec$n shaders/f32_matvec.comp -o src/spv_f32_matvec$n.inc >/dev/null
