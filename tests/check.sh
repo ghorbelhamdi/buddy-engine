@@ -15,12 +15,14 @@ if [ "${DOTPROD:-0}" = 1 ]; then
 fi
 if [ "${VULKAN:-0}" = 1 ]; then
     "${CXX:-c++}" "$@" tests/vulkan_output.cpp -ldl -o build/vulkan_output
+    "${CXX:-c++}" "$@" tests/prompt_inputs.cpp -ldl -o build/prompt_inputs
     "${CXX:-c++}" "$@" tests/gpu_overlay_test.cpp -ldl -o build/gpu_overlay_test
 fi
 build/packed
 build/context
 build/thermal
 build/sample_test
+if [ "${VULKAN:-0}" = 1 ]; then build/prompt_inputs; fi
 python3 tests/format.py
 if [ "${SERVER:-0}" = 1 ]; then
     "${CXX:-c++}" "$@" -O1 tests/api.cpp build/http.o build/httplib.o -ldl -o build/api

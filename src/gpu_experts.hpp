@@ -457,7 +457,7 @@ public:
         for (size_t c = 0; c < x.size(); c++) {
             require(x[c].size() == cols, "gpu experts: input width");
             if (plain[c]) quantize(x[c], c, xq, xs, xsum);
-            if (rotated[c]) rotate_quantize(x[c], c + max_cols, xq, xs, xsum);
+            if (rotated[c]) rotate_quantize(x[c], signs, c + max_cols, xq, xs, xsum);
         }
         auto* t = reinterpret_cast<uint32_t*>(table.data);     // first submission: slots not resident are skipped
         auto* t2 = reinterpret_cast<uint32_t*>(table_b.data);  // second submission (and down): resident slots skipped by gate_up
@@ -497,7 +497,7 @@ public:
                 reinterpret_cast<int8_t*>(q.data) + 64 * i, reinterpret_cast<int32_t*>(sum.data)[i]);
         }
     }
-    void rotate_quantize(std::span<const float> x, size_t column, Buffer& q, Buffer& scale, Buffer& sum) const {
+    static void rotate_quantize(std::span<const float> x, std::span<const int8_t> signs, size_t column, Buffer& q, Buffer& scale, Buffer& sum) {
         alignas(16) std::array<float, cols> v;
         std::copy(x.begin(), x.end(), v.begin());
         packed::rotate(v, signs);

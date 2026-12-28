@@ -30,6 +30,17 @@ int main(int argc,char** argv) try {
     require(argc==3 || argc==4,"provide IQ1_S shards, optional layer overlay");
     Model m(argv[1],argv[2],argc==4?argv[3]:nullptr);
     bool vk=std::getenv("TEST_VULKAN")!=nullptr;
+    // the sizes the overlay's experts have as slots, and a budget of four of the largest
+    std::set<size_t> sizes;
+    {
+        ExpertCache any(m,8u<<20,1);
+        for(int key=0;key<40*256;key++) {
+            size_t n=0;
+            for(int part=0;part<3;part++) n+=any.ref(key/256,part,key%256).padded();
+            sizes.insert(n);
+        }
+    }
+    const size_t four=4* *sizes.rbegin();
     for(bool direct:{false,true}) {
         ExpertCache cache(m,8u<<20,2,direct,vk);
         auto n=cache.capacity();
@@ -57,7 +68,7 @@ int main(int argc,char** argv) try {
         cache.report(std::cout);
     }
     {
-        ExpertCache prediction(m,4u<<20,2,false,vk,1);
+        ExpertCache prediction(m,four,2,false,vk,1);
         require(prediction.capacity()==4,"expected four cache slots");
         check(prediction,m,0,{3});
         check(prediction,m,0,{3});
@@ -74,7 +85,8 @@ int main(int argc,char** argv) try {
         prediction.report(std::cout);
     }
     {
-        ExpertCache c(m,4u<<20,2,false,vk);
+        ExpertCache c(m,four,2,false,vk);
+        require(c.capacity()==4,"expected four cache slots");
         check(c,m,0,{0,1,2,3});
         std::array<int,4> ids{4,0,1,2};
         auto a=c.acquire_start(0,ids);
@@ -86,12 +98,6 @@ int main(int argc,char** argv) try {
     }
     {   // experts of two sizes: a pool of slots for each, from a budget that holds a whole layer
         ExpertCache c(m,256u<<20,4);
-        std::set<size_t> sizes;
-        for(int key=0;key<40*256;key++) {
-            size_t n=0;
-            for(int part=0;part<3;part++) n+=c.ref(key/256,part,key%256).padded();
-            sizes.insert(n);
-        }
         std::vector<int> all(256),back(256);
         std::iota(all.begin(),all.end(),0);
         std::iota(back.rbegin(),back.rend(),0);
@@ -117,7 +123,7 @@ int main(int argc,char** argv) try {
             c.recover();
             check(c,m,5,all,4);
             c.report(std::cout);
-        }
+        } else std::cout<<sizes.size()<<" slot size(s): two pools not tested\n";
     }
     bool refused=false;
     try { ExpertCache small(m,1,2); } catch(const std::runtime_error&) {refused=true;}

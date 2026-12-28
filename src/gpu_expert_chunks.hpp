@@ -4,6 +4,7 @@
 // all the chunk's tokens routed to it (moe_gate_up_group, moe_down_group: TC tokens a workgroup, its weights fetched
 // once for them), then every token's weighted sum in rank order (moe_sum_group). On GpuExperts' device and cache chunks.
 #include "gpu_experts.hpp"
+#include "workers.hpp"
 
 namespace buddy {
 namespace spv {
@@ -16,6 +17,7 @@ class ExpertChunks {
 public:
     struct Routing { std::array<uint32_t, 8> ids; std::array<float, 8> coeff; float share; };
     using Buffer = GpuExperts::Buffer;
+    struct Inputs { Buffer q, scale, sum; };
 
 private:
     GpuExperts& g;
@@ -26,7 +28,6 @@ private:
     std::map<uint32_t, Variant> variants;       // by encoding
     // x as int8 by token, plain and (allocated for weights that take them) rotated; L: the routes sorted by expert; C:
     // coefficients; h and its int8 form, the experts' outputs and the tokens' sums
-    struct Inputs { Buffer q, scale, sum; };
     std::array<Inputs, 2> X;
     Buffer L, C, H, HQ, HS, HSUM, PART, Y;
     VkDescriptorPool pool{};
@@ -96,6 +97,21 @@ public:
     }
     ExpertChunks(const ExpertChunks&) = delete;   // (its objects on the device are released by process exit, as GpuLayers')
 
+    static constexpr size_t shared_from = 64;   // tokens
+    // The tokens' inputs (2048 each) as the kernels read them: plain, rotated or both. Every token's are its own, and a
+    // rotation takes seven times as long as quantizing: from shared_from tokens the workers share them.
+    static void inputs(std::span<const float* const> x, std::span<const int8_t> signs, std::array<bool, 2> reads, std::array<Inputs, 2>& to) {
+        auto some = [&](size_t begin, size_t end) {   // as GpuExperts::fill
+            for (size_t t = begin; t < end; t++) {
+                std::span<const float> in(x[t], 2048);
+                if (reads[0]) GpuExperts::quantize(in, t, to[0].q, to[0].scale, to[0].sum);
+                if (reads[1]) GpuExperts::rotate_quantize(in, signs, t, to[1].q, to[1].scale, to[1].sum);
+            }
+        };
+        if (reads[1] && x.size() >= shared_from && !serial_rows) workers().parallel(x.size(), some);
+        else some(0, x.size());
+    }
+
     // Every token's routed sum, [token][2048], after run()
     const Buffer& sums() const { return Y; }
 
@@ -127,11 +143,8 @@ public:
         }
         require(order.size() == named && variants.contains(any->down_type & ~rotated_inputs), "gpu layers: expert type not prepared");
         const bool turn = GpuExperts::turned(any->down_type);
-        for (size_t t = 0; t < T; t++) {   // as GpuExperts::fill
-            std::span<const float> in(x[t], 2048);
-            if (reads[0]) GpuExperts::quantize(in, t, X[0].q, X[0].scale, X[0].sum);
-            if (reads[1]) { require(have_inputs(1), "gpu layers: rotation not prepared"); g.rotate_quantize(in, t, X[1].q, X[1].scale, X[1].sum); }
-        }
+        require(!reads[1] || have_inputs(1), "gpu layers: rotation not prepared");
+        inputs(x, g.signs, reads, X);
         auto* list = reinterpret_cast<uint32_t*>(L.data);
         auto* co = reinterpret_cast<float*>(C.data);
         for (size_t t = 0; t < T; t++)

@@ -180,7 +180,7 @@ int main(int argc, char** argv) try {
         std::vector<int> few, any(256);
         std::iota(any.begin(), any.end(), 0);
         for (int i = 0; i < 40; i++) few.push_back(pick(kinds[size_t(i) % kinds.size()]));
-        for (size_t T : std::set<size_t>{1, 8, 9, 33, tokens}) {
+        for (size_t T : std::set<size_t>{1, 8, 9, 33, ExpertChunks::shared_from, tokens}) {
             if (T > tokens) continue;
             Batch x(T, Vec(2048));
             oracle.done.clear();
@@ -198,6 +198,23 @@ int main(int argc, char** argv) try {
             std::vector<const float*> in;
             for (auto& v : x) in.push_back(v.data());
             chunks.run(in, r, where);
+            {   // the inputs from one thread and from several: the same bits, and what they take (other tokens' in
+                // between, so that nothing left over passes for them)
+                const std::vector<const float*> others(in.rbegin(), in.rend());
+                const size_t limit = worker_limit;
+                auto all = [&] { auto* p = reinterpret_cast<const float*>(chunks.sums().data); return Vec(p, p + 2048 * T); };
+                std::array<double, 2> ms{1e9, 1e9};
+                const Vec before = all();
+                for (size_t i = 0; i < 2 * std::max<size_t>(1, reps); i++) {
+                    worker_limit = i % 2 ? limit : 1;
+                    chunks.run(others, r, where);   // (and the threads exist before the clock starts)
+                    auto t0 = std::chrono::steady_clock::now();
+                    chunks.run(in, r, where, [&] { auto& best = ms[i % 2]; best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); });
+                    require(all() == before, "a prompt's sums depend on the number of threads");
+                }
+                worker_limit = limit;
+                if (T == tokens && reps) std::printf("  inputs of %zu tokens: %.2f ms on one thread, %.2f on %zu\n", T, ms[0], ms[1], workers().size());
+            }
             for (size_t t = 0; t < T; t += std::max<size_t>(1, T / 24))   // (the CPU takes its time)
                 compare({reinterpret_cast<const float*>(chunks.sums().data) + 2048 * t, 2048}, oracle.sum(layer, x[t], r[t]), "prompt");
             if (T == tokens && reps) {
