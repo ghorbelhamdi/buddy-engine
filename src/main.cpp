@@ -105,8 +105,9 @@ int main(int argc, char** argv) try {
     std::unique_ptr<ExpertCache> cache;
     if(budget && budget_max>budget) {
         // A bigger cache reads less from storage (4 GB against 3: 40% fewer reads on code), but only from memory that
-        // is free now: beside the cache the engine takes about 2.4 GB, and 1.6 GB stay for the other apps.
-        const size_t beside=size_t(4096)<<20,free=memory_available();
+        // is free now: beside the cache the engine takes up to 3.5 GB (measured while it reads a long prompt), and 1.6 GB
+        // stay for the other apps, which Android closes otherwise.
+        const size_t beside=size_t(5120)<<20,free=memory_available();
         const size_t room=free>beside?free-beside:0;
         budget=std::clamp(room,budget,budget_max);
         std::cerr<<"expert cache: "<<(budget>>20)<<" MiB ("<<(free>>20)<<" MiB of memory available)\n";
