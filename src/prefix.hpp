@@ -188,6 +188,7 @@ inline void prime(Reference& ref,Speculator* spec,std::span<const uint32_t> toke
     }
     while(!tokens.empty()) {
         auto part=tokens.first(std::min<size_t>(ref.prompt_step(),tokens.size()));
+        if(part.size()<tokens.size()) ref.expect(part.size(),tokens.subspan(part.size()));
         ref.forward(part,Reference::Scores::none);
         tokens=tokens.subspan(part.size());
     }

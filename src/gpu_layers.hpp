@@ -1361,6 +1361,7 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
     // the token-only half of every token's per-layer embedding: prepared while the chunk before was read, or on its own
     // thread while the GPU runs layer 0 for every group (it is needed after layer 0's experts)
     auto ple_job=std::move(ple_next);
+    const auto after=std::exchange(upcoming,{});   // (said for this step only)
     const bool prepared=ple_job && ple_job->covers(history,tokens);
     if(!prepared) ple_job=ple_chunk(history,tokens);
     Batch ple_keys,ple_values;
@@ -1501,8 +1502,8 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
         }
         if(i==0) {   // the GPU is busy for the next 39 layers: time to prepare the next chunk's
             ple_keys=Batch(); ple_values=Batch();
-            const size_t next=upcoming.size()/B*B;
-            if(next>2*gpu_batch) ple_next=ple_chunk(history,std::span<const uint32_t>(upcoming).first(next));
+            const size_t next=after.size()/B*B;
+            if(next>2*gpu_batch) ple_next=ple_chunk(history,std::span<const uint32_t>(after).first(next));
         }
         phase(PromptTimes::cache);
         cache->release_all(acq.slots);

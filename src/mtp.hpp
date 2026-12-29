@@ -119,6 +119,7 @@ struct Speculator {
         while(true) {
             auto part=tokens.first(std::min<size_t>(target.prompt_step(),tokens.size()));
             tokens=tokens.subspan(part.size());
+            if(!tokens.empty()) target.expect(part.size(),tokens);   // (else a caller that reads step by step has said it)
             Batch hidden;
             auto mode=score_last && tokens.empty()?Reference::Scores::last:Reference::Scores::none;
             // (live progress: a chunk's tokens are read once the draft head has read them too, about three layers' time)
