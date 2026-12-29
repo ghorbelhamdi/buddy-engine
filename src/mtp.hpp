@@ -121,7 +121,17 @@ struct Speculator {
             tokens=tokens.subspan(part.size());
             Batch hidden;
             auto mode=score_last && tokens.empty()?Reference::Scores::last:Reference::Scores::none;
+            // (live progress: a chunk's tokens are read once the draft head has read them too, about three layers' time)
+            struct Share {Reference& ref; ~Share() {ref.draft_parts=ref.unread=0;}} share{target};
+            target.draft_parts=draft.gpu_predict?3:0;
+            target.unread=0;
             auto scores=target.forward(part,mode,&hidden);
+            const size_t behind=target.unread;
+            auto read=[&](size_t done) {
+                if(!behind) return;
+                target.unread=behind-behind*done/part.size();
+                if(target.on_partial) target.on_partial(target.shown());
+            };
             target.phase(PromptTimes::draft_observe);
             size_t i=0;
 #ifdef BUDDY_VULKAN
@@ -138,6 +148,7 @@ struct Speculator {
                         target.draft_stage(c,e,i+c?hidden[i+c-1]:previous,draft.position+c);
                     }
                     draft.position+=gpu_batch;
+                    if((i+gpu_batch)%256==0) read(i+gpu_batch);
                 }
             }
 #endif
@@ -146,6 +157,7 @@ struct Speculator {
                 if(!draft.gpu_predict) target.poll_thermal();
                 draft.observe(part[i],i?hidden[i-1]:previous,target.prompt_times);
             }
+            read(part.size());
             target.phase(PromptTimes::session);
             previous=std::move(hidden.back());
             if(tokens.empty()) return score_last?std::move(scores[0]):Vec{};

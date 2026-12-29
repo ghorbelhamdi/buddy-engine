@@ -186,6 +186,7 @@ class Session {
                 ref.check_request={};
                 ref.on_step=nullptr;
                 ref.on_partial=nullptr;
+                ref.expect_nothing();
                 ref.scheduler.reset();
                 gguf_dot::enabled=old;
                 std::fprintf(stderr,"release: local request\n");
@@ -193,7 +194,7 @@ class Session {
         } scope{ref};
         struct Idle { StatusFile& s; ~Idle() {s.idle();} } idle{status};
         status.begin();
-        ref.on_step=[this,total=ids.size()] {status.reading(ref.history.size(),total);};
+        ref.on_step=[this,total=ids.size()] {status.reading(ref.shown(),total);};
         ref.on_partial=[this,total=ids.size()](size_t through) {status.reading(through,total);};
         std::fprintf(stderr,"launch_slot_local n_prompt=%zu\n",ids.size());
         gguf_dot::enabled=integer;
@@ -269,8 +270,10 @@ class Session {
         };
         auto prime_to=[&](size_t end) {
             while(ref.history.size()<end) {
-                size_t n=ref.history.size();
-                prefix::prime(ref,spec.get(),ids.subspan(n,std::min<size_t>(ref.prompt_step(),end-n)));
+                const size_t n=ref.history.size(),step=std::min<size_t>(ref.prompt_step(),end-n);
+                const size_t known=n+step<end?end:std::max(end,ids.size()-1);   // (this read's end, or the request's)
+                ref.expect(step,std::span<const uint32_t>(ids).subspan(n+step,known-(n+step)));
+                prefix::prime(ref,spec.get(),ids.subspan(n,step));
                 resumable=ref.history.size();   // (a whole step: the state is consistent here)
                 progress();
                 if(resumable<end) check();   // (at the end the caller first saves what is worth keeping)
@@ -422,7 +425,7 @@ public:
         struct Restore {
             Session& s; bool old=gguf_dot::enabled;
             ~Restore() {
-                s.ref.on_step=nullptr; s.ref.on_partial=nullptr; s.ref.check_request={}; s.ref.scheduler.reset(); gguf_dot::enabled=old;
+                s.ref.on_step=nullptr; s.ref.on_partial=nullptr; s.ref.expect_nothing(); s.ref.check_request={}; s.ref.scheduler.reset(); gguf_dot::enabled=old;
                 s.status.idle(); s.reset(); s.base.reset();
             }
         } restore{*this};
@@ -437,13 +440,14 @@ public:
         for(auto& tokens:stale) {
             reset();
             std::fprintf(stderr,"system_cache warm_up tokens=%zu\n",tokens.size());
-            ref.on_step=[&] {check(); status.preparing(done+ref.history.size(),total);};
+            ref.on_step=[&] {check(); status.preparing(done+ref.shown(),total);};
             ref.on_partial=[&](size_t through) {status.preparing(done+through,total);};
             Tokens all(tokens);
             while(ref.history.size()<all.size()) {
                 check();
-                size_t n=ref.history.size();
-                prefix::prime(ref,spec.get(),all.subspan(n,std::min<size_t>(ref.prompt_step(),all.size()-n)));
+                const size_t n=ref.history.size(),step=std::min<size_t>(ref.prompt_step(),all.size()-n);
+                ref.expect(step,std::span<const uint32_t>(all).subspan(n+step));
+                prefix::prime(ref,spec.get(),all.subspan(n,step));
                 status.preparing(done+ref.history.size(),total);
             }
             ref.state_to_cpu();

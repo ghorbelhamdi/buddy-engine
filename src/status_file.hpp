@@ -8,7 +8,8 @@
 // each followed by "<reused> <prompt> <limit C>": the prompt's tokens restored from a saved state, the prompt's size
 // (0 0 outside a request) and the skin temperature the engine pauses at. BUDDY_SKIN_LIMIT_FILE: a file holding that
 // limit, read again every second (the app's slider), so it applies while the engine runs.
-// Written after every step and once a second (temperature, cooling pauses). The speed is measured over the last ~2 s (writing, optionally 8 s) or ~10 s (reading).
+// Written after every step and once a second (temperature, cooling pauses). The speed is measured over the last ~2 s (writing, optionally 8 s) or ~30 s (reading: a whole step with
+// its slower start, or the speed would jump at every step).
 // No prompt text, ever.
 #include "thermal.hpp"
 #include <atomic>
@@ -43,6 +44,7 @@ class StatusFile {
     Clock::time_point since;
     SpeedWindow window;
     std::chrono::seconds writing_span{2};
+    static constexpr std::chrono::seconds reading_span{30};
     std::atomic<bool> paused{false};   // a cooling pause since the last speed sample: the window starts over after it
     std::mutex lock;
     std::condition_variable wake;
@@ -101,13 +103,13 @@ public:
     void begin() { since = Clock::now(); window.samples.clear(); window.last = 0; }
     void reading(size_t done, size_t total) {
         char t[96];
-        double r = rate(done, std::chrono::seconds(10));
+        double r = rate(done, reading_span);
         std::snprintf(t, sizeof t, "reading %zu %zu %.2f %.1f", done, total, r, std::chrono::duration<double>(Clock::now() - since).count());
         set(t);
     }
     void preparing(size_t done, size_t total) {   // warm-up: an agent's system prompt read ahead of its chats
         char t[96];
-        double r = rate(done, std::chrono::seconds(10));
+        double r = rate(done, reading_span);
         std::snprintf(t, sizeof t, "preparing %zu %zu %.2f %.1f", done, total, r, std::chrono::duration<double>(Clock::now() - since).count());
         set(t);
     }

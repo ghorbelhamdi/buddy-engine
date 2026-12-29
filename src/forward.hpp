@@ -19,6 +19,7 @@
 #endif
 #include <functional>
 #include <iostream>
+#include <memory>
 
 namespace buddy {
 using Vec=std::vector<float>;
@@ -248,16 +249,16 @@ struct SparseKeys {
         return selected;
     }
 };
-#ifdef BUDDY_VULKAN
-class GpuLayers;
-// Ordinary batches still fit the eight-column expert path, including a chunk tail.
-inline constexpr size_t gpu_batch=8;
 // A writing step reads the last token and up to verify_columns-1 drafts. BUDDY_DRAFTS: how many at most (1 to 5, 3 without it).
 inline constexpr size_t verify_columns=6;
 inline size_t drafts_max() {
     static const size_t n=[] {const char* v=getenv("BUDDY_DRAFTS"); return v?std::clamp<size_t>(size_t(std::atoi(v)),1,verify_columns-1):size_t(3);}();
     return n;
 }
+#ifdef BUDDY_VULKAN
+class GpuLayers;
+// Ordinary batches still fit the eight-column expert path, including a chunk tail.
+inline constexpr size_t gpu_batch=8;
 inline const bool draft_group=[] {
     const char* v=std::getenv("BUDDY_DRAFT_GROUP");
     return v && View(v)=="8";
@@ -296,7 +297,12 @@ struct Reference : SequenceState {
     ExpertCache* cache;
     bool parallel_experts=false,profile=false;
     std::function<void()> on_step;   // called after every forward step (live progress); history.size() is current
-    std::function<void(size_t)> on_partial;   // within a layer-major prompt chunk: tokens read so far, estimated by layers done
+    std::function<void(size_t)> on_partial;   // within a layer-major prompt chunk: tokens read so far, estimated by the work done
+    // Live progress counts a chunk's tokens in parts of about equal time: its start (embeddings, layer 0), the 39 layers
+    // after it and, with drafts, the draft head's reading of the same tokens (Speculator::prefill sets draft_parts).
+    size_t draft_parts=0;
+    size_t unread=0;   // tokens in history that progress doesn't count yet: the draft head still has to read them
+    size_t shown() const {return history.size()-std::min(unread,history.size());}
     // A forward step that did not finish left some layers ahead of others: the state can't be continued (a cancelled
     // chunk puts its layers back first, and clears this).
     bool mid_step=false;
@@ -635,6 +641,91 @@ struct Reference : SequenceState {
         }
         for(size_t h=0;h<rows.size();h++) decode(table,rows[h],Output(emb).subspan(h*128,128));
         return emb;
+    }
+    // The token-only half for a whole prompt chunk (ple_embedding, then the key and value projections), on a thread of its
+    // own. It needs the chunk's tokens and the two before them, no layer: the next chunk's is prepared while the GPU reads
+    // this one, or the GPU would wait seconds for it between two chunks. Same bits, whenever it runs.
+    struct PleChunk {
+        std::vector<uint32_t> tokens;   // up to two before the chunk, then the chunk's
+        size_t before=0;
+        std::shared_ptr<std::atomic<bool>> stop=std::make_shared<std::atomic<bool>>(false);
+        std::future<std::pair<Batch,Batch>> result;
+        PleChunk()=default;
+        PleChunk(const PleChunk&)=delete;
+        ~PleChunk() {*stop=true;}   // (no longer wanted: the future then waits for its thread, a fraction of a second)
+        // it holds this chunk's rows (and perhaps more after them)
+        bool covers(std::span<const uint32_t> history,std::span<const uint32_t> chunk) const {
+            const size_t n=std::min<size_t>(history.size(),2);
+            return result.valid() && before==n && tokens.size()>=n+chunk.size() &&
+                   std::equal(history.end()-ptrdiff_t(n),history.end(),tokens.begin()) &&
+                   std::equal(chunk.begin(),chunk.end(),tokens.begin()+ptrdiff_t(n));
+        }
+    };
+    std::unique_ptr<PleChunk> ple_next;
+    std::vector<uint32_t> upcoming;   // the prompt right after the step now read, as far as the next step takes it
+    // A caller that reads a long prompt says before each step what follows it. (Only a whole step: a shorter one may end
+    // with tokens outside its chunk, and what follows it is short or not known yet.)
+    void expect(size_t step,std::span<const uint32_t> after) {
+        upcoming.clear();
+#ifdef BUDDY_VULKAN
+        if(layers && step==prompt_chunk && step%gpu_chunk_batch==0) {
+            after=after.first(std::min(after.size(),step));
+            upcoming.assign(after.begin(),after.end());
+        }
+#else
+        (void)step; (void)after;
+#endif
+    }
+    void expect_nothing() {upcoming.clear(); ple_next.reset();}
+    std::unique_ptr<PleChunk> ple_chunk(std::span<const uint32_t> history,std::span<const uint32_t> chunk) {
+        auto job=std::make_unique<PleChunk>();
+        job->before=std::min<size_t>(history.size(),2);
+        job->tokens.assign(history.end()-ptrdiff_t(job->before),history.end());
+        job->tokens.insert(job->tokens.end(),chunk.begin(),chunk.end());
+        const Tensor& key=model.at("blk.1.ple_key.weight");     // the per-layer embedding weights live under layer 1
+        const Tensor& value=model.at("blk.1.ple_value.weight");
+        job->result=std::async(std::launch::async,[this,&key,&value,all=job->tokens,at=job->before,stop=job->stop,
+                                                   dot=gguf_dot::enabled,limit=worker_limit] {
+            gguf_dot::enabled=dot; worker_limit=limit;   // (both are per thread: this one's are the request's)
+            const size_t n=all.size()-at;
+            auto go_on=[&] {if(*stop) throw std::runtime_error("prompt chunk no longer wanted");};
+            const bool times=getenv("BUDDY_CHUNK_TIMES")!=nullptr;
+            const auto t0=std::chrono::steady_clock::now();
+            Batch embs(n);
+            // eight threads: the table rows are random reads of a 5 GB file, and the storage serves them in parallel
+            {
+                // (a failure in one is the request's, not the process's: kept, and thrown once all have ended)
+                const size_t lanes=8;
+                std::array<std::exception_ptr,lanes> failure;
+                auto lane=[&](size_t w) {
+                    try {
+                        for(size_t c=w;c<n;c+=lanes) {
+                            go_on();
+                            embs[c]=ple_embedding(all[at+c],std::span<const uint32_t>(all).first(at+c));
+                        }
+                    } catch(...) {failure[w]=std::current_exception();}
+                };
+                std::vector<std::future<void>> pool;   // (they join by themselves, also when one can't be started)
+                for(size_t w=0;w<lanes;w++) pool.push_back(std::async(std::launch::async,lane,w));
+                for(auto& t:pool) t.get();
+                for(auto& e:failure) if(e) std::rethrow_exception(e);
+            }
+            const auto t1=std::chrono::steady_clock::now();
+            std::pair<Batch,Batch> out;
+            for(size_t c=0;c<n;c+=256) {   // (in blocks, so that a stop doesn't wait for all of them; the same bits)
+                go_on();
+                Batch part(std::make_move_iterator(embs.begin()+ptrdiff_t(c)),std::make_move_iterator(embs.begin()+ptrdiff_t(std::min(n,c+256))));
+                for(auto& v:project(key,part)) out.first.push_back(std::move(v));
+                go_on();
+                for(auto& v:project(value,part)) out.second.push_back(std::move(v));
+            }
+            if(times)
+                std::fprintf(stderr,"chunk ple: table %.0f ms, projections %.0f ms\n",
+                             std::chrono::duration<double,std::milli>(t1-t0).count(),
+                             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t1).count());
+            return out;
+        });
+        return job;
     }
     // The first half of ple() for a token that will run next (or a draft that may), on a thread of its own: its table
     // rows and projections need the token and the two before it, not the layers. ple() waits for it.

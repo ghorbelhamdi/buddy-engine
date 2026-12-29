@@ -1358,44 +1358,12 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
     // layers 1..38: every group in one submission (two: the next layer's reads start after the first quarter)
     static const bool batched=!getenv("BUDDY_GROUP_SUBMITS");
     prefix.clear();
-    // the token-only half of every token's per-layer embedding, its projections batched over the chunk: on its own
+    // the token-only half of every token's per-layer embedding: prepared while the chunk before was read, or on its own
     // thread while the GPU runs layer 0 for every group (it is needed after layer 0's experts)
+    auto ple_job=std::move(ple_next);
+    const bool prepared=ple_job && ple_job->covers(history,tokens);
+    if(!prepared) ple_job=ple_chunk(history,tokens);
     Batch ple_keys,ple_values;
-    prefix="blk.1.";   // the per-layer embedding weights live under layer 1
-    const Tensor& ple_key_w=weight("ple_key");
-    const Tensor& ple_value_w=weight("ple_value");
-    prefix.clear();
-    auto ple_job=std::async(std::launch::async,[&,dot=gguf_dot::enabled,limit=worker_limit] {
-        gguf_dot::enabled=dot; worker_limit=limit;   // (both are per thread: this one's are the request's)
-        std::vector<uint32_t> all(history.begin(),history.end());
-        all.insert(all.end(),tokens.begin(),tokens.end());
-        const size_t at=history.size();
-        Batch embs(tokens.size());
-        // eight threads: the table rows are random reads of a 5 GB file, and the storage serves them in parallel
-        auto t_emb=std::chrono::steady_clock::now();
-        {
-            // (a failure in one is the request's, not the process's: kept, and thrown once all have ended)
-            const size_t lanes=8;
-            std::array<std::exception_ptr,lanes> failure;
-            auto lane=[&](size_t w) {
-                try {
-                    for(size_t c=w;c<tokens.size();c+=lanes)
-                        embs[c]=ple_embedding(tokens[c],std::span<const uint32_t>(all).first(at+c));
-                } catch(...) {failure[w]=std::current_exception();}
-            };
-            std::vector<std::future<void>> pool;   // (they join by themselves, also when one can't be started)
-            for(size_t w=0;w<lanes;w++) pool.push_back(std::async(std::launch::async,lane,w));
-            for(auto& t:pool) t.get();
-            for(auto& e:failure) if(e) std::rethrow_exception(e);
-        }
-        auto t_proj=std::chrono::steady_clock::now();
-        ple_keys=project(ple_key_w,embs);
-        ple_values=project(ple_value_w,embs);
-        if(getenv("BUDDY_CHUNK_TIMES"))
-            std::fprintf(stderr,"chunk ple: table %.0f ms, projections %.0f ms\n",
-                         std::chrono::duration<double,std::milli>(t_proj-t_emb).count(),
-                         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t_proj).count());
-    });
     for(size_t g=0;g<G;g++) {   // layer 0's non-expert part
         phase(PromptTimes::embed);
         for(size_t c=0;c<B;c++) {
@@ -1410,14 +1378,17 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
         collect(g);
     }
     phase(PromptTimes::ple_wait);
-    ple_job.get();
+    std::tie(ple_keys,ple_values)=ple_job->result.get();
+    ple_job.reset();
     phase(PromptTimes::chunk);
     stats.mark(stats.embed);
     static const bool times=getenv("BUDDY_CHUNK_TIMES")!=nullptr;
     auto t0=std::chrono::steady_clock::now();
-    // live progress inside the chunk: its tokens count as read in proportion to the layers done (whole tokens are
-    // only through the model at the end; history already holds them from layer 0 on)
-    auto layer_done=[&](int i) {if(on_partial) on_partial(base+tokens.size()*size_t(i+1)/40);};
+    // live progress inside the chunk: its tokens count as read in proportion to the work done (whole tokens are
+    // only through the model at the end; history already holds them from layer 0 on). The start takes about as long as
+    // ten layers when its embeddings weren't prepared ahead, else as three.
+    const size_t first=prepared?3:10,parts=first+39+draft_parts;
+    auto layer_done=[&](int i) {if(on_partial) on_partial(base+tokens.size()*(first+size_t(i))/parts);};
     for(int i=0;i<40;++i) {
         phase(PromptTimes::chunk);
         rollback.between=true;
@@ -1528,6 +1499,11 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
             name_ahead(g);
             if(!asked && g+1<G && g+1>=std::max<size_t>(1,G/4)) {phase(PromptTimes::cache); cache->prefetch_ids(i+1,ahead,256); asked=true;}
         }
+        if(i==0) {   // the GPU is busy for the next 39 layers: time to prepare the next chunk's
+            ple_keys=Batch(); ple_values=Batch();
+            const size_t next=upcoming.size()/B*B;
+            if(next>2*gpu_batch) ple_next=ple_chunk(history,std::span<const uint32_t>(upcoming).first(next));
+        }
         phase(PromptTimes::cache);
         cache->release_all(acq.slots);
         stats.mark(stats.attention);
@@ -1542,6 +1518,7 @@ inline void Reference::forward_chunk(std::span<const uint32_t> tokens,Batch* hid
     }
     rollback.armed=false;
     prefix.clear();
+    unread=tokens.size()*draft_parts/parts;   // (shown as read once the draft head has read them)
     phase(PromptTimes::forward);
     stats.report(base,tokens.size());
 }
