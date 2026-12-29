@@ -13,11 +13,14 @@ class Reply {
     const Request& req;
     const Plan& plan;
     Send send;
+    // A tool call leaves only whole (decode_calls). What the model writes of it
+    // goes here meanwhile, piece by piece, for a client that wants to show it.
+    std::function<void(View)> draft;
     std::string id;
     Json base;
     bool thinking,tool=false,stopped=false;
     std::string pending,plain,reasoning;
-    size_t produced=0;
+    size_t produced=0,shown=0;
 
     void chunk(Json delta,const Json& finish=nullptr) {
         if(!send) return;
@@ -81,11 +84,16 @@ class Reply {
             pending.erase(0,n);
             break;
         }
+        if(tool && draft) {
+            size_t n=boundary(pending,pending.size()-held);
+            if(n>shown) {draft(View(pending).substr(shown,n-shown)); shown=n;}
+        }
         return !stopped;
     }
 public:
-    Reply(const Request& request,const Plan& job,std::string name,std::string identifier,Send sender)
-        :req(request),plan(job),send(std::move(sender)),id(std::move(identifier)),
+    Reply(const Request& request,const Plan& job,std::string name,std::string identifier,Send sender,
+          std::function<void(View)> drafts={})
+        :req(request),plan(job),send(std::move(sender)),draft(std::move(drafts)),id(std::move(identifier)),
          thinking(req.chat.effort!="off") {
         base={{"id","chatcmpl-"+id},{"object",send?"chat.completion.chunk":"chat.completion"},
               {"created",std::time(nullptr)},{"model",std::move(name)}};

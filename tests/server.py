@@ -177,6 +177,21 @@ def contract():
         assert streamed(parts)=='Opening. ' and choice(parts[-1])['finish_reason']=='tool_calls'
         calls=choice(parts[-2])['delta']['tool_calls']
         assert [c['index'] for c in calls]==[0,1] and calls[0]['id']!=calls[1]['id']
+        # what it writes of a call, in comment lines while it writes it: the same text, before the calls themselves
+        written='Opening. '+tool.replace('007','grün 😀 <b>\n')
+        conn,r=open_request(chat(written,stream=True,**opts))
+        lines=r.read().decode().split('\n')
+        conn.close()
+        notes=[line[7:].split(' ',1) for line in lines if line.startswith(': call ')]
+        at=[i for i,line in enumerate(lines) if line.startswith('data: ') and 'tool_calls' in line][0]
+        assert ''.join(json.loads(text) for _,text in notes)==written[9:] and len(notes)>50
+        ids={i for i,_ in notes}
+        sent=choice(json.loads(lines[at][6:]))['delta']['tool_calls'][0]['id']
+        assert len(ids)==1 and sent=='call_'+ids.pop()+'_0'
+        assert max(i for i,line in enumerate(lines) if line.startswith(': call '))<at
+        conn,r=open_request(chat('no call',stream=True,**opts))
+        assert b': call ' not in r.read()
+        conn.close()
         for bad in (tool[:-2],tool.replace('tap','unknown'),tool.replace('64','false'),
                     tool.replace('element','other'),tool+'junk',tool.replace('element','label')):
             assert choice(request(chat(bad,**opts)))['message']=={'role':'assistant','content':bad}

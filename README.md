@@ -91,6 +91,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer choose-
 ```
 
 It answers one request at a time, text only, and always picks the likeliest token (temperature and the like are ignored).
+A streamed tool call comes whole, once it is complete. What the model writes of it comes before that in comment lines, which
+clients skip: `: call ID "text"`, for a call that will be `call_ID_0`.
 The window is 32,768 tokens.
 
 ## Options

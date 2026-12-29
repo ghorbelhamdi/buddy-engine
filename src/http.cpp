@@ -144,11 +144,16 @@ void serve(int port,const std::string& alias,Prepare prepare,Warm warm) {
                         auto event="data: "+body+"\n\n";
                         if(!sink.write(event.data(),event.size())) throw Disconnected{};
                     };
+                    // comment lines, as the ping below: clients that don't know them skip them
+                    auto draft=[&](View piece) {
+                        auto line=": call "+id+" "+dump(Json(std::string(piece)))+"\n\n";
+                        if(!sink.write(line.data(),line.size())) throw Disconnected{};
+                    };
                     try {
                         // Keep the HTTP stream alive during a long first prefill.
                         using Clock=std::chrono::steady_clock;
                         auto last=Clock::now();
-                        Reply(*req,job,alias,id,write).run([&] {
+                        Reply(*req,job,alias,id,write,draft).run([&] {
                             check();
                             auto now=Clock::now();
                             if(now-last>=std::chrono::seconds(2)) {   // (also how a client behind a relay is found gone)
