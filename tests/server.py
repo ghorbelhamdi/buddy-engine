@@ -93,6 +93,18 @@ def basic():
               b'['*200+b']'*200):
         assert request(b,400)['error']
     assert request(chat('bad',max_tokens=16385),400)['error']
+    # numbers past a type's range, too deep arguments and too large bodies are refused, not wrapped or read
+    for n in (2**63+5,2**64-1,2**64,-2**63,1.5,'5'):
+        assert request(chat('bad',max_tokens=n),400)['error']
+    for name in ('temperature','top_p','top_k','presence_penalty'):
+        assert request(json.dumps(chat('bad',**{name:7})).replace('7','1e999').encode(),400)['error']
+        assert request(chat('bad',**{name:-3}),400)['error']
+    deep={'role':'assistant','tool_calls':[{'function':{'name':'f','arguments':'{"a":'+'['*70+']'*70+'}'}}]}
+    assert request({'messages':[deep]},400)['error']
+    assert request(b'{"messages":[{"role":"user","content":"\xff"}]}',400)['error']
+    conn,r=open_request(b' '*((2<<20)+1))
+    assert r.status==413
+    conn.close()
 
 def tool_turn():
     # A byte vocabulary with one merge, two small placeholder tensors and no inference.
@@ -106,13 +118,15 @@ def tool_turn():
         return pack('<IIQ',9,8,len(ss))+b''.join(map(string,ss))
     indirect=iter(range(256,512))
     vocab=[chr(i if 33<=i<=126 or 161<=i<=172 or i>=174 else next(indirect)) for i in range(256)]
-    vocab+=['ab','<|im_end|>']
+    markers=['<|im_end|>','<|im_start|>','<think>','</think>','<tool_call>','</tool_call>']
+    newline=vocab[10]
+    vocab+=['ab',newline*2,*markers]
     template=r"# Tools\n' </tools>\n' <tool_call>\n<function={function-name}>'"
     meta={'general.architecture':pack('<I',8)+string('qwen4exp'),
           'tokenizer.chat_template':pack('<I',8)+string(template),
           'tokenizer.ggml.pre':pack('<I',8)+string('qwen4'),
-          'tokenizer.ggml.tokens':strings(vocab),'tokenizer.ggml.merges':strings(['a b']),
-          'tokenizer.ggml.token_type':numbers([1]*257+[3]),
+          'tokenizer.ggml.tokens':strings(vocab),'tokenizer.ggml.merges':strings(['a b',f'{newline} {newline}']),
+          'tokenizer.ggml.token_type':numbers([1]*258+[3,3]+[4]*4),
           'qwen4exp.attention.compress_ratios':numbers([4]*41)}
     for k,v in {'block_count':41,'embedding_length':2048,'expert_count':256,'expert_used_count':8,
                 'hyper_connection.count':4,'ssm.state_size':128,'attention.head_count':16,

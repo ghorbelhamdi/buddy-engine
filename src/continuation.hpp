@@ -34,10 +34,10 @@ struct ToolTurn {
     // The target may already contain the end token if the draft guessed it.
     // Always retain its exact prefix. Only the new suffix goes through the tokenizer.
     bool extend(const Chat& next,const Tokenizer& tokenizer,std::span<const uint32_t> history,uint32_t eos,
-                View suffix,size_t room,std::vector<uint32_t>& ids) const {
-        if(history.empty() || !suffix.starts_with("<|im_end|>") || compare(next)) return false;
+                const Prompt& suffix,size_t room,std::vector<uint32_t>& ids) const {
+        if(history.empty() || !suffix.text.starts_with("<|im_end|>") || compare(next)) return false;
         if(history.size()<=ids.size() && std::equal(history.begin(),history.end(),ids.begin())) return false;
-        auto tail=tokenizer.encode(suffix,true);
+        auto tail=tokenizer.encode(suffix.text,true,suffix.content);
         if(tail.empty() || tail.front()!=eos) return false;
         size_t skip=history.back()==eos;
         if(tail.size()<=skip || history.size()+tail.size()-skip>room) return false;

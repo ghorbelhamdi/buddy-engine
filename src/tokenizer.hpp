@@ -159,14 +159,19 @@ public:
         }
     }
     View piece(Id id) const {return pieces.at(id);}
-    std::vector<Id> encode(View text,bool specials) const {
+    // specials: markers in the text become control tokens, except in the ranges of ordinary (in order, as begin and
+    // end offsets). A text without markers there gives the same tokens with and without those ranges.
+    std::vector<Id> encode(View text,bool specials,std::span<const std::pair<size_t,size_t>> ordinary={}) const {
         std::vector<Id> out;
         size_t start=0;
         if(specials) {
             for(size_t i=0;i<text.size();) {
+                while(!ordinary.empty() && ordinary.front().second<=i) ordinary=ordinary.subspan(1);
+                if(!ordinary.empty() && ordinary.front().first<=i) {i=ordinary.front().second;continue;}
+                auto rest=text.substr(i,(ordinary.empty()?text.size():ordinary.front().first)-i);
                 Id hit=missing;
                 if(text[i]=='<') for(auto id:special) {
-                    if(text.substr(i).starts_with(pieces[id])) { hit=id; break; }
+                    if(rest.starts_with(pieces[id])) { hit=id; break; }
                 }
                 if(hit==missing) {++i;continue;}
                 regular(text.substr(start,i-start),out);
