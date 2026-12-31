@@ -4,69 +4,23 @@
 #include "model.hpp"
 #include "../cache.hpp"
 #include "../workers.hpp"
+#include <linux/aio_abi.h>
+#include <sys/syscall.h>
 
 namespace buddy::mcpm {
-// An expert's matrix as the kernels read it (shaders/m_q3.glsl): the numbers of the file's three-bit rows, not one changed,
-// but in other places. The upper bit of a weight and of a scale is turned over, which makes them signed.
-struct Slot {
-    static constexpr size_t weights=size_t(2048)*512,blocks=weights/256,bytes=110*blocks,side=128;
-private:
-    typedef uint8_t Bytes16 __attribute__((vector_size(16)));
-    static Bytes16 load16(const uint8_t* p) {Bytes16 v; std::memcpy(&v,p,16); return v;}
-    static void store16(uint8_t* p,Bytes16 v) {std::memcpy(p,&v,16);}
-    // 128 weights, 48 bytes, from their 32 low and 32 high bytes; half: which bits of the high ones.
-    static void codes(const uint8_t* low,const uint8_t* high,bool half,uint8_t* to,size_t step) {
-        Bytes16 v[8];                        // 16 weights each
-        for(size_t i=0;i<2;i++) {
-            const Bytes16 l=load16(low+16*i),h=~load16(high+16*i)>>(half?4:0);
-            v[i]=(l&3)|((h&1)<<2);
-            v[2+i]=(l>>2&3)|((h>>1&1)<<2);
-            v[4+i]=(l>>4&3)|((h>>2&1)<<2);
-            v[6+i]=(l>>6)|((h>>3&1)<<2);
-        }
-        store16(to,v[0]<<5|v[1]<<2|v[6]>>1);
-        store16(to+step,v[2]<<5|v[3]<<2|(v[6]&1)|(v[7]&1)<<1);
-        store16(to+2*step,v[4]<<5|v[5]<<2|v[7]>>1);
-    }
-    static std::array<uint32_t,3> scales(const uint8_t* s) {
-        std::array<uint32_t,3> out{};
-        for(size_t g=0;g<16;g++) {
-            const uint32_t low=g<8?s[g]&15u:s[g-8]>>4,v=(low|(s[8+g%4]>>(2*(g/4))&3u)<<4)^32u;
-            if(g<15) out[g/5]|=v<<(6*(g%5));
-            else for(size_t k=0;k<3;k++) out[k]|=(v>>(2*k)&3u)<<30;
-        }
-        return out;
-    }
-    template<class T> static void put(uint8_t* at,T v) {std::memcpy(at,&v,sizeof v);}
-public:
-    static void fill(const uint8_t* from,uint8_t* to,bool down) {
-        constexpr size_t step=16*side;
-        const size_t across=down?2:8,rows=blocks/across;
-        for(size_t r=0;r<rows;r++) {
-            uint8_t* group=to+r/side*side*across*110;
-            const size_t lane=r%side;
-            for(size_t b=0;b<across;b++,from+=110) {
-                for(size_t half=0;half<2;half++) codes(from+32+32*half,from,half,group+(b*6+3*half)*step+16*lane,step);
-                const auto s=scales(from+96);
-                uint8_t* behind=group+across*6*step;
-                if(down) {
-                    put(behind+16*lane+4*b,s[0]);
-                    put(behind+16*lane+8+4*b,s[1]);
-                    put(behind+step+8*lane+4*b,s[2]);
-                    std::memcpy(behind+step+8*side+4*lane+2*b,from+108,2);
-                } else {
-                    for(size_t k=0;k<3;k++) put(behind+(b/4*3+k)*step+16*lane+4*(b%4),s[k]);
-                    std::memcpy(behind+6*step+16*lane+2*b,from+108,2);
-                }
-            }
-        }
-    }
-};
+namespace spv {
+#include "spv_m_unpack.inc"
+#include "spv_m_unpack_down.inc"
+}
+// An expert's matrix: 4096 blocks of 256 three-bit weights, as many bytes in the file as in the kernels' memory, where
+// they are in other places (shaders/m_unpack.comp puts them there, shaders/m_q3.glsl describes them).
+struct Slot {static constexpr size_t blocks=4096,bytes=110*blocks;};
 
 // The experts that are in memory. A layer has room for some of its experts, at most all, in three buffers: the gates, the
 // ups and the downs. An expert is at the same place in each, and `place` says where, for the kernels too.
 // Memory comes in groups of eight places, so that a layer's room can grow and shrink while the buffers, and every command
 // that was recorded with them, stay as they are. Used by one thread, beside the readers.
+// The readers put the file's bytes straight into memory that the GPU sees, and the GPU moves them to their places.
 class Arena {
 public:
     static constexpr uint32_t absent=UINT32_MAX;
@@ -78,14 +32,18 @@ private:
         std::vector<uint32_t> holds;         // by place
         std::vector<uint64_t> used;          // by expert: when it was last needed
         size_t room=0;                       // places with memory
+        std::array<VkCommandBuffer,2> unpack{};
     };
-    struct Job {const uint8_t* mapped; const Mapping* file; size_t offset; uint8_t* to; bool down;};
+    struct Job {const Mapping* file; size_t offset; uint8_t* to;};   // a matrix
+    static constexpr size_t landing=24;           // experts between the file and their places, at most
     Device& gpu;
     const Weights& weights;
     const size_t first,experts;
     std::vector<Layer> layers;               // those with experts
     std::map<const Mapping*,DirectFile> files;
     uint64_t now=0;
+    Device::Buffer raw,moves,move_counts;    // the landing places; [half][expert]: from which to which place; dispatch sizes
+    Device::Kernel unpack,unpack_down;
 
     std::mutex lock;
     std::condition_variable work,done;
@@ -94,35 +52,44 @@ private:
     std::exception_ptr failure;
     bool stopped=false;
     std::vector<std::thread> readers;
+    aio_context_t queue=0;                   // the system's own, which needs no readers; 0: not allowed here
+    std::vector<iocb> asked;
+    std::vector<Job> pending;
+    size_t in_queue=0;
 
-    void read(const Job& j,uint8_t* bounce) {
-        constexpr size_t page=4096;
-        const size_t before=j.offset%page,end=before+Slot::bytes;
-        const int direct=files.at(j.file).fd;
-        ssize_t got=-1;
-        if(direct>=0) do got=pread(direct,bounce,(end+page-1)&~(page-1),off_t(j.offset-before)); while(got<0 && errno==EINTR);
-        if(got<0 || size_t(got)<end) for(size_t at=before;at<end;at+=size_t(got)) {
-            do got=pread(j.file->fd,bounce+at,end-at,off_t(j.offset-before+at)); while(got<0 && errno==EINTR);
+    bool direct(const Job& j) const {return files.at(j.file).fd>=0 && j.offset%4096==0;}
+    // got: bytes that are there already; negative: none, and not that way
+    void read(const Job& j,ssize_t got) {
+        // (through the page cache if the file, its system or the GPU's memory does not allow the direct way)
+        for(size_t at=got<0?0:size_t(got);at<Slot::bytes;at+=size_t(got)) {
+            do got=pread(j.file->fd,j.to+at,Slot::bytes-at,off_t(j.offset+at)); while(got<0 && errno==EINTR);
             require(got>0,"cannot read an expert");
         }
-        Slot::fill(bounce+before,j.to,j.down);
     }
-    void reader() {
-        prefer_fast_cores();
-        struct alignas(4096) Page {uint8_t bytes[4096];};
-        std::vector<Page> bounce(Slot::bytes/4096+2);
-        for(;;) {
-            std::unique_lock guard(lock);
-            work.wait(guard,[&] {return stopped || !jobs.empty();});
-            if(stopped) return;
+    void read(const Job& j) {
+        ssize_t got=-1;
+        if(direct(j)) do got=pread(files.at(j.file).fd,j.to,Slot::bytes,off_t(j.offset)); while(got<0 && errno==EINTR);
+        read(j,got);
+    }
+    // Takes jobs while there are any. `guard` holds the lock before and after.
+    void work_off(std::unique_lock<std::mutex>& guard) {
+        while(!jobs.empty()) {
             const auto job=jobs.front();
             jobs.pop_front();
             guard.unlock();
             std::exception_ptr bad;
-            try {read(job,bounce[0].bytes);} catch(...) {bad=std::current_exception();}
+            try {read(job);} catch(...) {bad=std::current_exception();}
             guard.lock();
             if(bad) failure=bad;
             if(!--open) done.notify_all();
+        }
+    }
+    void reader() {
+        prefer_fast_cores();
+        std::unique_lock guard(lock);
+        while(!stopped) {
+            work.wait(guard,[&] {return stopped || !jobs.empty();});
+            if(!stopped) work_off(guard);
         }
     }
     void stop() {
@@ -166,22 +133,94 @@ private:
         gpu.free(l.groups[worst]);
         l.room-=group;
     }
-    void start(size_t layer,uint32_t expert,uint32_t place) {
-        auto& l=at(layer);
-        leave(layer,place);
-        l.holds[place]=expert;
-        std::lock_guard guard(lock);
-        for(auto p:{Part::gate,Part::up,Part::down}) {
-            const auto t=weights.expert(layer,expert,p);
-            jobs.push_back({t.data.data(),t.file,size_t(t.data.data()-t.file->bytes.data()),memory(l,place,p),p==Part::down});
-            ++open;
+    struct Load {uint32_t expert,place;};
+    // These experts are on their way to the first landing places of this half of them.
+    void start(size_t layer,std::span<const Load> loads,size_t side) {
+        std::vector<Job> all;
+        for(size_t i=0;i<loads.size();i++) for(auto p:{Part::gate,Part::up,Part::down}) {
+            const auto t=weights.expert(layer,loads[i].expert,p);
+            all.push_back({t.file,size_t(t.data.data()-t.file->bytes.data()),raw.data+((side*landing/2+i)*3+size_t(p))*Slot::bytes});
         }
-    }
-    void finish() {
+        size_t given=0;
+        if(queue && std::ranges::all_of(all,[&](auto& j) {return direct(j);})) {
+            asked.assign(all.size(),{});
+            std::vector<iocb*> list;
+            for(size_t i=0;i<all.size();i++) {
+                auto& a=asked[i];
+                a.aio_data=i;
+                a.aio_lio_opcode=IOCB_CMD_PREAD;
+                a.aio_fildes=uint32_t(files.at(all[i].file).fd);
+                a.aio_buf=uint64_t(all[i].to);
+                a.aio_nbytes=Slot::bytes;
+                a.aio_offset=int64_t(all[i].offset);
+                list.push_back(&a);
+            }
+            pending=all;
+            while(given<all.size()) {
+                const auto n=syscall(__NR_io_submit,queue,long(all.size()-given),list.data()+given);
+                if(n<=0) break;
+                given+=size_t(n);
+            }
+            in_queue=given;
+        }
+        if(given==all.size()) return;
+        {
+            std::lock_guard guard(lock);
+            jobs.insert(jobs.end(),all.begin()+long(given),all.end());
+            open+=all.size()-given;
+        }
         work.notify_all();
+    }
+    // What was started has landed when it returns, or it throws, and nothing is under way any more.
+    void finish() {
+        std::exception_ptr bad;
+        while(in_queue) {
+            std::array<io_event,16> events;
+            const auto n=syscall(__NR_io_getevents,queue,1L,long(std::min(in_queue,events.size())),events.data(),nullptr);
+            if(n<0 && errno==EINTR) continue;
+            if(n<=0) std::terminate();       // (memory that the system may still write to cannot be used or given back)
+            in_queue-=size_t(n);
+            for(long i=0;i<n;i++) try {read(pending[events[size_t(i)].data],ssize_t(events[size_t(i)].res));}
+                                  catch(...) {bad=std::current_exception();}
+        }
         std::unique_lock guard(lock);
+        work_off(guard);
         done.wait(guard,[&] {return !open;});
-        if(failure) std::rethrow_exception(std::exchange(failure,nullptr));
+        if(failure) bad=std::exchange(failure,nullptr);
+        if(bad) std::rethrow_exception(bad);
+    }
+    VkCommandBuffer place_all(size_t layer,std::span<const Load> loads) {
+        auto& l=at(layer);
+        for(auto& x:loads) {
+            leave(layer,x.place);
+            l.holds[x.place]=x.expert;
+            where(layer,x.expert)=x.place;
+        }
+        try {return load(layer,loads);}
+        catch(...) {forget(layer); throw;}
+    }
+    // The GPU's part for the experts that have landed there.
+    VkCommandBuffer move(size_t layer,std::span<const Load> loads,size_t side) {
+        auto to=moves.as<std::array<uint32_t,2>>().subspan(side*landing/2);
+        for(size_t i=0;i<loads.size();i++) to[i]={uint32_t(side*landing/2+i),loads[i].place};
+        move_counts.as<uint32_t>()[6*side+1]=move_counts.as<uint32_t>()[6*side+4]=uint32_t(loads.size());
+        return at(layer).unpack[side];
+    }
+    // Reads them all; half of the landing places fill while the GPU empties the others. The last ones are left for the
+    // command buffer it returns.
+    VkCommandBuffer load(size_t layer,std::span<const Load> loads) {
+        VkCommandBuffer last{};
+        for(size_t n=0,side=0;n<loads.size();side^=1) {
+            const auto part=loads.subspan(n,std::min(landing/2,loads.size()-n));
+            gpu.wait();                      // (for what empties this half)
+            start(layer,part,side);
+            if(last) gpu.submit({&last,1});
+            finish();
+            last=move(layer,part,side);
+            n+=part.size();
+        }
+        gpu.wait();
+        return last;
     }
 public:
     Device::Buffer places;                   // [layer * experts + expert]: where the expert is
@@ -214,13 +253,36 @@ public:
             l.holds.assign(groups*group,absent);
             l.used.assign(experts,0);
         }
+        raw=gpu.buffer(landing*3*Slot::bytes);
+        moves=gpu.buffer(landing*8);
+        move_counts=gpu.buffer(2*6*4,true);
+        std::ranges::copy(std::array<uint32_t,12>{4,0,1,16,0,1,4,0,1,16,0,1},move_counts.as<uint32_t>().begin());
+        unpack=gpu.kernel(spv::spv_m_unpack,3,8);
+        unpack_down=gpu.kernel(spv::spv_m_unpack_down,3,8);
+        for(auto& l:layers) {
+            std::array<VkDescriptorSet,3> sets;
+            for(size_t p=0;p<3;p++) sets[p]=gpu.set(p==2?unpack_down:unpack,{&raw,&moves,&l.stacks[p]});
+            for(uint32_t side=0;side<2;side++) {
+                const auto c=l.unpack[side]=gpu.record();
+                for(uint32_t p=0;p<3;p++) {
+                    gpu.use(c,p==2?unpack_down:unpack,sets[p]);
+                    gpu.push(c,unpack,std::array<uint32_t,2>{p,side*uint32_t(landing/2)});
+                    gpu.dispatch(c,move_counts,2*side+(p==2));
+                }
+                gpu.finish(c);
+            }
+        }
         places=gpu.buffer(s.layers*experts*4);
         std::ranges::fill(places.as<uint32_t>(),absent);
         resize(bytes);
+        if(syscall(__NR_io_setup,unsigned(landing*3),&queue)<0) queue=0;
         try {for(size_t i=0;i<threads;i++) readers.emplace_back(&Arena::reader,this);} catch(...) {stop();throw;}
     }
     Arena(const Arena&)=delete;
-    ~Arena() {stop();}
+    ~Arena() {
+        stop();
+        if(queue) syscall(__NR_io_destroy,queue);
+    }
 
     const Device::Buffer& stack(size_t layer,Part p) const {return layers.at(layer-first).stacks[size_t(p)];}
     size_t room(size_t layer) const {return std::min(layers.at(layer-first).room,experts);}
@@ -243,16 +305,17 @@ public:
         for(size_t i=0;i<n;i++) while(layers[i].room>target(i)) drop_group(first+i);
         for(size_t i=0;i<n;i++) while(layers[i].room<target(i)) add_group(first+i);
     }
-    // These experts of a layer are there when it returns, whichever others have to go. The GPU must be idle.
-    void need(size_t layer,std::span<const uint32_t> ids) {
+    // These experts of a layer, whichever others have to go. They are there once the command buffer it returns, if any,
+    // has run. The GPU must be idle.
+    VkCommandBuffer need(size_t layer,std::span<const uint32_t> ids) {
         auto& l=at(layer);
         ++now;
-        size_t missing=0;
+        std::vector<Load> loads;
         for(auto e:ids) {
             l.used.at(e)=now;
-            missing+=!holds(layer,e);
+            if(!holds(layer,e)) loads.push_back({e,0});
         }
-        if(!missing) return;
+        if(loads.empty()) return {};
         const auto begin=std::chrono::steady_clock::now();
         // empty places first, then the experts that were not needed for the longest time
         std::vector<std::pair<uint64_t,uint32_t>> free;
@@ -261,39 +324,28 @@ public:
             if(e==absent) free.emplace_back(0,p);
             else if(l.used[e]!=now) free.emplace_back(l.used[e]+1,p);
         }
-        std::ranges::sort(free);
-        size_t next=0;
-        try {
-            for(auto e:ids) if(!holds(layer,e)) {
-                require(next<free.size(),"more experts needed at once than the layer has room for");
-                const auto place=free[next++].second;
-                start(layer,e,place);
-                where(layer,e)=place;
-            }
-            finish();
-        } catch(...) {
-            forget(layer);
-            throw;
-        }
-        misses+=missing;
+        require(loads.size()<=free.size(),"more experts needed at once than the layer has room for");
+        std::ranges::partial_sort(free,free.begin()+long(loads.size()));
+        for(size_t i=0;i<loads.size();i++) loads[i].place=free[i].second;
+        const auto last=place_all(layer,loads);
+        misses+=loads.size();
         seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+        return last;
     }
     // Experts for the places that are still empty, before anything asks for them.
     void fill() {
         for(size_t layer=first;layer<first+layers.size();layer++) {
             auto& l=at(layer);
+            std::vector<Load> loads;
             uint32_t e=0;
-            try {
-                for(uint32_t p=0;p<l.holds.size();p++) if(l.groups[p/group].data && l.holds[p]==absent) {
-                    while(e<experts && holds(layer,e)) ++e;
-                    if(e==experts) break;
-                    start(layer,e,p);
-                    where(layer,e)=p;
-                }
-                finish();
-            } catch(...) {
-                forget(layer);
-                throw;
+            for(uint32_t p=0;p<l.holds.size();p++) if(l.groups[p/group].data && l.holds[p]==absent) {
+                while(e<experts && holds(layer,e)) ++e;
+                if(e==experts) break;
+                loads.push_back({e++,p});
+            }
+            if(const auto last=place_all(layer,loads)) {
+                gpu.submit({&last,1});
+                gpu.wait();
             }
         }
     }

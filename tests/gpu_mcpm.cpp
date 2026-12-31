@@ -52,9 +52,11 @@ struct LayersProbe {
         L.prepare(tokens);
         if(tokens==1) {
             e.counts[Layers::Step::split_step]={2,uint32_t(L.length/128+1),1};
-            auto& a=L.layers[l];
             std::vector<VkCommandBuffer> all;
-            if(rest) {all={a.choose}; if(routed) all.push_back(a.apply);} else all={a.attention};
+            auto record=[&](auto&& steps) {all.push_back(L.gpu.record()); steps(all.back()); L.gpu.finish(all.back());};
+            if(!rest) record([&](auto c) {L.attention(c,l,0);});
+            else record([&](auto c) {L.choose(c,l,0);});
+            if(rest && routed) record([&](auto c) {L.apply(c,l);});
             e.run(all,l,l+(rest && routed),0,2);
             return;
         }
@@ -185,12 +187,12 @@ static void row_back(const uint8_t* slot,size_t across,size_t row,uint8_t* to) {
         }
     }
 }
-static void bytes(const Weights& w,Arena& arena,std::mt19937& rng) {
+static void bytes(const Weights& w,Device& gpu,Arena& arena,std::mt19937& rng) {
     auto& s=w.sizes;
     for(int n=0;n<50;n++) {
         const auto layer=s.first_expert_layer+rng()%(s.layers-s.first_expert_layer);
         const auto id=uint32_t(rng()%s.experts);
-        arena.need(layer,{&id,1});
+        if(const auto moved=arena.need(layer,{&id,1})) {gpu.submit({&moved,1}); gpu.wait();}
         for(auto part:{Part::gate,Part::up,Part::down}) {
             const auto file=w.expert(layer,id,part).data;
             const size_t across=part==Part::down?2:8;
@@ -211,7 +213,7 @@ static void check(const Weights& w) {
     const double made=available();
     auto arena=std::make_unique<Arena>(gpu,w,SIZE_MAX,8,16);
     const double taken=available();
-    bytes(w,*arena,rng);
+    bytes(w,gpu,*arena,rng);
     Experts experts(gpu,w,*arena);
     const double ready=available();
     const double t0=seconds();

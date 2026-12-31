@@ -50,7 +50,8 @@ private:
     Device::Buffer counts_now,halt,biases,given,h,x,xs,xl,scores,q,qs,parts,jobs,routes;
     std::vector<Layer> layers;
     VkDescriptorSet to_sum{},to_sum_state{};
-    VkCommandBuffer scratch{};
+    VkCommandBuffer scratch{},nothing{};
+    std::vector<VkCommandBuffer> before;     // what has to run ahead of scratch
 
     void dispatch(VkCommandBuffer c,Step s,bool fixed) {
         if(fixed) gpu.dispatch(c,counts[s][0],counts[s][1]);
@@ -89,20 +90,21 @@ private:
     std::span<const uint32_t> chosen(size_t l) const {return layers[l-first].routes.as<uint32_t>().subspan(2*used,used);}
     // One token, one submission. all: recorded commands, among them for each of the layers from..to-1 that of its router
     // and, right behind it, that of its experts; the first router's is number `first_router`, the next is `apart` further.
-    void run(std::span<const VkCommandBuffer> all,size_t from,size_t to,size_t first_router,size_t apart) {
+    void run(std::vector<VkCommandBuffer> all,size_t from,size_t to,size_t first_router,size_t apart) {
         restore();
         for(size_t begin=0;;) {
-            gpu.submit(all.subspan(begin));
+            gpu.submit(std::span(all).subspan(begin));
             gpu.wait();
             const auto stopped=halt.as<uint32_t>()[0];
             if(!stopped) break;
             const size_t l=stopped-1;
             require(l>=from && l<to,"gpu: halted at a layer that was not asked for");
             ++halts;
-            arena.need(l,chosen(l));
+            const auto moved=arena.need(l,chosen(l));
             auto r=layers[l-first].routes.as<uint32_t>();
             for(size_t k=0;k<used;k++) r[k]=arena.place(l,r[2*used+k]);
-            begin=first_router+apart*(l-from)+1;
+            begin=first_router+apart*(l-from);
+            all[begin]=moved?moved:nothing;       // (in the router's place, which has run)
             restore();
         }
         for(size_t l=from;l<to;l++) arena.touch(l,chosen(l));
@@ -143,7 +145,7 @@ private:
         std::ranges::stable_partition(order,[&](uint32_t e) {return arena.holds(l,e);});
         for(size_t from=0;from<order.size();) {
             const auto part=std::span(order).subspan(from,std::min(arena.room(l),order.size()-from));
-            arena.need(l,part);
+            if(const auto moved=arena.need(l,part)) before.push_back(moved);
             from+=part.size();
             // a job: an expert's place and up to three of its routes
             auto job=jobs.as<std::array<uint32_t,4>>();
@@ -158,11 +160,7 @@ private:
                 gpu.dispatch(scratch,second?width/256:hidden/256,n);
                 gpu.barrier(scratch);
             }
-            if(from<order.size()) {
-                gpu.finish(scratch);
-                gpu.submit({&scratch,1});
-                gpu.wait();
-            }
+            if(from<order.size()) finish();
         }
         gpu.use(scratch,sum,add?to_sum_state:to_sum);
         gpu.push(scratch,sum,uint32_t(add));
@@ -171,6 +169,7 @@ private:
     }
     // Inputs in `given` as they are, sums to y.
     void group(size_t l,size_t tokens) {
+        before.clear();
         gpu.restart(scratch);
         gpu.use(scratch,norm,layers[l-first].to_plain);
         gpu.push(scratch,norm,NormPush{size.epsilon,1});
@@ -183,7 +182,9 @@ private:
     }
     void finish() {
         gpu.finish(scratch);
-        gpu.submit({&scratch,1});
+        before.push_back(scratch);
+        gpu.submit(before);
+        before.clear();
         gpu.wait();
     }
 public:
@@ -223,8 +224,10 @@ public:
         jobs=gpu.buffer((R/3+size.experts)*16);
         to_sum=gpu.set(sum,{&routes,&parts,&y});
         to_sum_state=gpu.set(sum,{&routes,&parts,&state});
-        scratch=gpu.record();
-        gpu.finish(scratch);
+        for(auto c:{&scratch,&nothing}) {
+            *c=gpu.record();
+            gpu.finish(*c);
+        }
 
         const auto floats=[&](const Tensor& t) {
             auto b=gpu.buffer(t.data.size());

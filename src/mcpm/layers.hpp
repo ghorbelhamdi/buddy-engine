@@ -41,7 +41,7 @@ private:
         Device::Buffer norm,k,v;
         Dense query,gate,key,value,out,ffn_gate,ffn_up,ffn_down;
         VkDescriptorSet to_norm{},to_ffn_norm{},to_prep{},to_split{};
-        VkCommandBuffer attention{},choose{},apply{};
+        VkCommandBuffer up_to{};             // one token: the experts of the layer before, and this one up to its router
     };
     Device& gpu;
     const Weights& weights;
@@ -52,7 +52,7 @@ private:
     std::vector<Layer> layers;
     Dense output;
     VkDescriptorSet to_merge{},to_silu{},to_output_norm{};
-    VkCommandBuffer finish{};
+    VkCommandBuffer last_experts{},finish{};
     std::vector<Device::Piece> pieces;
     std::vector<double> frequencies;
 
@@ -171,25 +171,22 @@ private:
         }
         hold(length+tokens);
     }
-    // One token, whose state is in place, through the layers from..to-1, and through the output if that is asked for.
-    void one(size_t from,size_t to,bool score) {
+    // One token, whose state is in place, through all layers, and through the output if that is asked for.
+    void one(bool score) {
         prepare(1);
         experts.counts[Step::split_step]={2,uint32_t(length/128+1),1};
         std::vector<VkCommandBuffer> all;
-        const size_t first=std::clamp(size.first_expert_layer,from,to);
-        for(size_t l=from;l<to;l++) {
-            all.push_back(layers[l].attention);
-            all.push_back(layers[l].choose);
-            if(l>=first) all.push_back(layers[l].apply);
-        }
+        for(size_t l=size.first_expert_layer;l<size.layers;l++) all.push_back(layers[l].up_to);
+        all.push_back(last_experts);
         if(score) all.push_back(finish);
-        experts.run(all,first,to,2*(first-from)+1,3);
+        experts.run(all,size.first_expert_layer,size.layers,0,1);
     }
-    void many(size_t from,size_t to,uint32_t tokens) {
+    void many(uint32_t tokens) {
         prepare(tokens);
         const auto c=experts.scratch;
+        experts.before.clear();
         gpu.restart(c);
-        for(size_t l=from;l<to;l++) {
+        for(size_t l=0;l<size.layers;l++) {
             attention(c,l,tokens);
             choose(c,l,tokens);
             if(l<size.first_expert_layer) continue;
@@ -279,10 +276,20 @@ public:
             }
             a.to_prep=gpu.set(prep,{&queries,&new_keys,&new_values,&turn,&at,&halves,&a.k,&a.v});
             a.to_split=gpu.set(split,{&halves,&a.k,&a.v,&at,&experts.parts});
-            a.attention=recorded([&](auto c) {attention(c,l,0);});
-            a.choose=recorded([&](auto c) {choose(c,l,0);});
-            if(routed) a.apply=recorded([&](auto c) {apply(c,l);});
         }
+        // (few and large: each command buffer adds to the time a submission takes)
+        for(size_t l=size.first_expert_layer;l<size.layers;l++) layers[l].up_to=recorded([&](auto c) {
+            if(l==size.first_expert_layer) for(size_t i=0;i<l;i++) {
+                attention(c,i,0);
+                choose(c,i,0);
+            } else {
+                apply(c,l-1);
+                gpu.barrier(c);
+            }
+            attention(c,l,0);
+            choose(c,l,0);
+        });
+        last_experts=recorded([&](auto c) {apply(c,size.layers-1);});
         output_norm=floats(w.at("output_norm.weight"));
         to_output_norm=gpu.set(experts.norm,{&experts.state,&output_norm,&experts.h,&experts.x,&experts.xs,&experts.xl});
         output=matrix(w.at("output.weight"),Step::vocabulary,x,scores);
@@ -330,9 +337,9 @@ public:
             ids=ids.subspan(part.size());
             for(size_t t=0;t<part.size();t++) decode(table,part[t],experts.state.as<float>().subspan(t*width,width));
             const bool last=score && ids.empty();
-            if(part.size()==1) one(0,size.layers,last);
+            if(part.size()==1) one(last);
             else {
-                many(0,size.layers,uint32_t(part.size()));
+                many(uint32_t(part.size()));
                 if(last) {
                     std::memmove(experts.state.data,experts.state.data+(part.size()-1)*width*4,width*4);
                     experts.restore();

@@ -71,6 +71,8 @@ own() {   # name, shader, options
     sed -i '1i// SPDX-License-Identifier: Apache-2.0' "src/mcpm/spv_m_$name.inc"
 }
 for s in norm router gate_up down gate_up_group down_group sum_group silu prep split merge; do own $s m_$s; done
+own unpack m_unpack
+own unpack_down m_unpack -DDOWN
 own score f32_matvec
 own score_many f32_matvec -DNC=8 -DPROMPT
 # dense matrices of four and six bits: one token, or as many tokens and rows a workgroup as were fastest

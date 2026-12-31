@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// An expert's matrix from the file's rows into its slot (m_q3.glsl). The numbers stay the same; the upper bit of a weight
+// and of a scale is turned over, which makes them signed. Grid (128 rows, experts), a lane a row.
+// In the file a block of 256 weights has 110 bytes: 32 of high bits, 64 of low bits, 12 of scales, a half float.
+#ifdef DOWN
+#define ACROSS 2u        // blocks a row
+#else
+#define ACROSS 8u
+#endif
+#define SLOT 28160u
+#define ROWS 128u
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Fb { uint FROM[]; };      // [slot of the reading buffer][gate, up, down]
+layout(set=0,binding=1,std430) readonly buffer Jb { uvec2 JOBS[]; };     // slot there, place
+layout(set=0,binding=2,std430) writeonly buffer Mb { uvec4 M[]; };
+layout(set=0,binding=2,std430) writeonly buffer M2b { uvec2 M2[]; };
+layout(set=0,binding=2,std430) writeonly buffer M1b { uint M1[]; };
+layout(push_constant) uniform P { uint part; uint first; } p;   // first job of this dispatch
+uint at;                 // the block's first word
+bool odd;                // it starts in the middle of it
+uint word(uint i) { return odd ? (FROM[at + i] >> 16u) | (FROM[at + i + 1u] << 16u) : FROM[at + i]; }
+uvec4 four(uint i) { return uvec4(word(i), word(i + 1u), word(i + 2u), word(i + 3u)); }
+void main() {
+    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * ROWS + lane;
+    uvec2 job = JOBS[p.first + gl_WorkGroupID.y];
+    uint from = (job.x * 3u + p.part) * SLOT * 4u + row * ACROSS / 2u * 55u, to = job.y * SLOT + gl_WorkGroupID.x * ACROSS * 880u;
+    uint s[ACROSS][3], ds[ACROSS / 2u];
+    for (uint b = 0u; b < ACROSS; b++) {
+        odd = (b & 1u) != 0u;
+        at = from + b / 2u * 55u + (odd ? 27u : 0u);
+        uvec4 high0 = ~four(0u), high1 = ~four(4u);
+        [[unroll]] for (uint n = 0u; n < 2u; n++) {
+            uvec4 l0 = four(8u + 8u * n), l1 = four(12u + 8u * n), h0 = high0 >> (4u * n), h1 = high1 >> (4u * n), v[8];
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                v[2u * k] = ((l0 >> (2u * k)) & 0x03030303u) | (((h0 >> k) & 0x01010101u) << 2u);
+                v[2u * k + 1u] = ((l1 >> (2u * k)) & 0x03030303u) | (((h1 >> k) & 0x01010101u) << 2u);
+            }
+            uint w = to + (b * 6u + 3u * n) * ROWS + lane;
+            M[w] = (v[0] << 5u) | (v[1] << 2u) | ((v[6] >> 1u) & 0x03030303u);
+            M[w + ROWS] = (v[2] << 5u) | (v[3] << 2u) | (v[6] & 0x01010101u) | ((v[7] & 0x01010101u) << 1u);
+            M[w + 2u * ROWS] = (v[4] << 5u) | (v[5] << 2u) | ((v[7] >> 1u) & 0x03030303u);
+        }
+        uvec3 scales = uvec3(word(24u), word(25u), word(26u));
+        s[b] = uint[3](0u, 0u, 0u);
+        for (uint g = 0u; g < 16u; g++) {
+            uint shift = 8u * (g & 3u), low = ((g & 4u) == 0u ? scales.x : scales.y) >> (shift + (g < 8u ? 0u : 4u));
+            uint v = ((low & 15u) | (((scales.z >> (shift + 2u * (g >> 2u))) & 3u) << 4u)) ^ 32u;
+            if (g < 15u) s[b][g / 5u] |= v << (6u * (g % 5u));
+            else { s[b][0] |= (v & 3u) << 30u; s[b][1] |= ((v >> 2u) & 3u) << 30u; s[b][2] |= (v >> 4u) << 30u; }
+        }
+        uint d = odd ? FROM[at + 27u] >> 16u : FROM[at + 27u] & 0xffffu;
+        if (odd) ds[b / 2u] |= d << 16u; else ds[b / 2u] = d;
+    }
+    uint side = to + ACROSS * 6u * ROWS;
+#ifdef DOWN
+    M[side + lane] = uvec4(s[0][0], s[1][0], s[0][1], s[1][1]);
+    M2[(side + ROWS) * 2u + lane] = uvec2(s[0][2], s[1][2]);
+    M1[(side + ROWS) * 4u + 2u * ROWS + lane] = ds[0];
+#else
+    [[unroll]] for (uint f = 0u; f < 2u; f++) [[unroll]] for (uint k = 0u; k < 3u; k++)
+        M[side + (3u * f + k) * ROWS + lane] = uvec4(s[4u * f][k], s[4u * f + 1u][k], s[4u * f + 2u][k], s[4u * f + 3u][k]);
+    M[side + 6u * ROWS + lane] = uvec4(ds[0], ds[1], ds[2], ds[3]);
+#endif
+}
