@@ -56,7 +56,8 @@ public:
     std::function<void()> poll;              // asked before every token and between a prompt's layers; it may throw: the text stays as it was
     std::function<void(size_t)> on_read;     // tokens of the text read so far, also within a part of a prompt
 
-    Runner(const Weights& w,size_t bytes,size_t readers) {
+    // storage: a folder for what makes the next start faster; empty: none
+    Runner(const Weights& w,size_t bytes,size_t readers,const std::string& storage={}):gpu(storage.empty()?storage:storage+"/minicpm5-kernels.bin") {
         arena=std::make_unique<Arena>(gpu,w,std::max(bytes,Arena::smallest(w.sizes)),readers);
         experts=std::make_unique<Experts>(gpu,w,*arena);
         layers=std::make_unique<Layers>(gpu,w,*experts,context);
@@ -64,6 +65,7 @@ public:
             if(on_read) on_read(text.size()+reading*layer/n);
             if(poll) poll();
         };
+        gpu.keep_compiled();
         arena->fill();
     }
     std::span<const uint32_t> history() const {return text;}

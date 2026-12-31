@@ -2,6 +2,7 @@
 #pragma once
 #include "../gguf.hpp"
 #include <chrono>
+#include <fstream>
 #include <dlfcn.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -35,6 +36,7 @@ private:
     X(GetDeviceQueue) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
     X(BindBufferMemory) X(MapMemory) X(CreateShaderModule) X(DestroyShaderModule) X(CreateDescriptorSetLayout) \
     X(DestroyDescriptorSetLayout) X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateComputePipelines) X(DestroyPipeline) \
+    X(CreatePipelineCache) X(GetPipelineCacheData) X(DestroyPipelineCache) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateCommandPool) \
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBindPipeline) \
     X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdPipelineBarrier) X(CreateFence) \
@@ -51,6 +53,9 @@ private:
     VkCommandPool commands{};
     VkFence fence{};
     VkQueryPool stamps{};
+    VkPipelineCache compiled{};
+    std::string compiled_file;
+    size_t compiled_before=0;
     std::vector<VkDescriptorPool> pools;
     std::vector<Kernel> kernels;
     std::vector<Buffer> buffers;
@@ -76,6 +81,7 @@ private:
             }
             for(auto p:pieces) FreeMemory(device,p,nullptr);
             if(stamps) DestroyQueryPool(device,stamps,nullptr);
+            if(compiled) DestroyPipelineCache(device,compiled,nullptr);
             if(fence) DestroyFence(device,fence,nullptr);
             if(commands) DestroyCommandPool(device,commands,nullptr);
             DestroyDevice(device,nullptr);
@@ -206,8 +212,34 @@ public:
     size_t largest_binding=0;
     uint64_t submissions=0;
 
-    Device() {
-        try {open();} catch(...) {close();throw;}
+    // compiled: a file where the driver's compiled kernels are kept from one start to the next, which saves seconds;
+    // empty: none. A file of another driver, or a damaged one, is ignored by the driver.
+    explicit Device(std::string file={}):compiled_file(std::move(file)) {
+        try {
+            open();
+            std::string old;
+            if(!compiled_file.empty()) {
+                std::ifstream f(compiled_file,std::ios::binary);
+                old.assign(std::istreambuf_iterator<char>(f),{});
+            }
+            compiled_before=old.size();
+            VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            info.initialDataSize=old.size();
+            info.pInitialData=old.data();
+            if(CreatePipelineCache(device,&info,nullptr,&compiled)!=VK_SUCCESS) compiled={};
+        } catch(...) {close();throw;}
+    }
+    // After the last kernel: keeps what was compiled.
+    void keep_compiled() {
+        size_t size=0;
+        if(!compiled || compiled_file.empty() || GetPipelineCacheData(device,compiled,&size,nullptr)!=VK_SUCCESS || size==compiled_before) return;
+        std::string data(size,0);
+        if(GetPipelineCacheData(device,compiled,&size,data.data())!=VK_SUCCESS) return;
+        const auto next=compiled_file+".new";
+        std::ofstream f(next,std::ios::binary);
+        f.write(data.data(),std::streamsize(size));
+        f.close();
+        if(!f || std::rename(next.c_str(),compiled_file.c_str())) std::remove(next.c_str());
     }
     Device(const Device&)=delete;
     ~Device() {close();}
@@ -292,7 +324,7 @@ public:
         VkComputePipelineCreateInfo p{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         p.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,module,"main",nullptr};
         p.layout=k.layout;
-        const auto r=CreateComputePipelines(device,VK_NULL_HANDLE,1,&p,nullptr,&k.pipe);
+        const auto r=CreateComputePipelines(device,compiled,1,&p,nullptr,&k.pipe);
         DestroyShaderModule(device,module,nullptr);
         check(r,"kernel");
         kernels.push_back(k);

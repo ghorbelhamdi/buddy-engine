@@ -96,7 +96,8 @@ static std::unique_ptr<mcpm::Runner> open_runner(const mcpm::Weights& weights,si
         least=std::clamp(free>beside?free-beside:0,least,most);
         std::cerr<<"expert memory: "<<(least>>20)<<" MiB ("<<(free>>20)<<" MiB of memory available)\n";
     }
-    auto runner=std::make_unique<mcpm::Runner>(weights,least,readers);
+    const char* storage=std::getenv("BUDDY_SYSTEM_CACHE_DIR");   // (the folder of the saved system prompts, private to the app)
+    auto runner=std::make_unique<mcpm::Runner>(weights,least,readers,storage?storage:"");
     auto& a=runner->memory();
     std::cerr<<"MiniCPM5 on "<<runner->device()<<": "<<a.room(weights.sizes.first_expert_layer)<<" of "<<weights.sizes.experts<<" experts a layer, "
              <<(a.bytes()>>20)<<" MiB, ready in "<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<" s\n";
