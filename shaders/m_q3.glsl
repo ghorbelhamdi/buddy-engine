@@ -14,6 +14,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #define SLOT 28160u    // uvec4 a matrix
 #define ROWS 128u
+#define LATE 0x80000000u   // beside an expert's place: it was read after the router asked for it
 #define GATE_UP 55u    // uvec4 a row of 2048: 48 of codes; for blocks 0..3, then 4..7, the first, second and third words of their scales; 8 half floats
 #define DOWN 1760u     // uvec4 for 128 rows of 512: 6 a row of codes a block; the scales' first and second words; 2 words a row, the third ones; the half floats
 // (a saturating sum that never saturates: the GPU has one instruction for it, but not for a sum of its own)

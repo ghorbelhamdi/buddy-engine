@@ -4,6 +4,7 @@
 #include "m_q3.glsl"
 // One token: h = silu(gate x) * (up x) of the routed experts, and h as int8 for the down matrix. A workgroup takes 128 rows
 // of one route, a lane a row. The expert's place comes from the router, at one binding for all.
+// After a halt the experts that are there go first, while the others are read; those come later and are marked.
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) readonly buffer Rb { uint R[]; };
 layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };
@@ -34,8 +35,11 @@ layout(set=0,binding=6,std430) writeonly buffer QSb { float QS[]; };
 #ifndef LOOP
 #define LOOP
 #endif
+layout(push_constant) uniform P { uint late; } p;
 void main() {
-    uint lane = gl_LocalInvocationID.x, route = gl_WorkGroupID.y, at = R[route] * SLOT + gl_WorkGroupID.x * GATE_UP * ROWS + lane;
+    uint lane = gl_LocalInvocationID.x, route = gl_WorkGroupID.y, place = R[route];
+    if (p.late != 0u ? (place & LATE) == 0u : place == ~0u) return;
+    uint at = (place & ~LATE) * SLOT + gl_WorkGroupID.x * GATE_UP * ROWS + lane;
     float gate = 0.0, up = 0.0;
     ROW_TIMES_X(G, gate)
     ROW_TIMES_X(U, up)

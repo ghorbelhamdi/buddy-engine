@@ -19,8 +19,8 @@ namespace spv {
 //
 // One token: a layer is two recorded command buffers, `choose` (input, router) and `apply` (the 16 experts). Those of
 // many layers go out in one submission. The router looks up where its experts are. If one is not in memory, it halts
-// the submission: every size after it is zero. The CPU reads what is missing, writes the places the router could not
-// find, and submits again from that layer's `apply`.
+// the submission: every size after it is zero. The CPU reads what is missing while the GPU goes on with the experts that
+// are there, writes the places the router could not find, and submits the rest.
 // Many tokens: the CPU sorts the routes by expert after the router, so that an expert is read once for all its tokens.
 // With less room than experts it goes through them in parts.
 class Experts {
@@ -30,7 +30,7 @@ private:
     friend struct ExpertsProbe;              // (tests/gpu_mcpm.cpp)
     friend class Layers;
     friend struct LayersProbe;
-    static constexpr uint32_t width=2048,used=16,hidden=512,record=3*used;   // record: places, weights, experts of a token
+    static constexpr uint32_t width=2048,used=16,hidden=512,record=3*used,late_mark=1u<<31;   // record: places, weights, experts of a token
     // Every dispatch size of a step of one token, the whole model's (layers.hpp): a halt clears them all.
     enum Step : uint32_t {once,scores_step,gate_up_step,down_step,rows256,rows512,rows2048,rows4096,rows8192,heads,split_step,vocabulary,steps};
     using Counts=std::array<uint32_t,3>;
@@ -40,7 +40,7 @@ private:
         Device::Buffer norm,router,routes;
         VkDescriptorSet to_norm{},to_plain{},to_score{},to_route{},to_gate_up{},to_down{},to_down_alone{};
         VkDescriptorSet to_score_many{},to_route_many{},to_gate_up_group{},to_down_group{};
-        VkCommandBuffer choose{},apply{},choose_plain{},apply_alone{};
+        VkCommandBuffer choose{},apply{},choose_plain{},apply_alone{},early{},late{},late_alone{};
     };
     Device& gpu;
     const Sizes& size;
@@ -50,7 +50,7 @@ private:
     Device::Buffer counts_now,halt,biases,given,h,x,xs,xl,scores,q,qs,parts,jobs,routes;
     std::vector<Layer> layers;
     VkDescriptorSet to_sum{},to_sum_state{};
-    VkCommandBuffer scratch{},nothing{};
+    VkCommandBuffer scratch{};
     std::vector<VkCommandBuffer> before;     // what has to run ahead of scratch
 
     void dispatch(VkCommandBuffer c,Step s,bool fixed) {
@@ -74,9 +74,11 @@ private:
         if(fixed) gpu.barrier(c);
         else gpu.barrier_sizes(c);
     }
-    void apply(VkCommandBuffer c,size_t l,bool add,bool fixed=false) {
+    // late: only the experts that were missing, and the sum of all
+    void apply(VkCommandBuffer c,size_t l,bool add,bool fixed=false,bool late=false) {
         auto& at=layers[l-first];
         gpu.use(c,gate_up,at.to_gate_up);
+        gpu.push(c,gate_up,uint32_t(late));
         dispatch(c,gate_up_step,fixed);
         gpu.barrier(c);
         gpu.use(c,down,add?at.to_down:at.to_down_alone);
@@ -88,24 +90,28 @@ private:
         halt.as<uint32_t>()[0]=0;
     }
     std::span<const uint32_t> chosen(size_t l) const {return layers[l-first].routes.as<uint32_t>().subspan(2*used,used);}
-    // One token, one submission. all: recorded commands, among them for each of the layers from..to-1 that of its router
-    // and, right behind it, that of its experts; the first router's is number `first_router`, the next is `apart` further.
-    void run(std::vector<VkCommandBuffer> all,size_t from,size_t to,size_t first_router,size_t apart) {
+    // One token, one submission: `all`, recorded commands with the routers of the layers from..to-1. If the one of layer l
+    // halts, what is behind it does nothing. Then `early(l)` runs, all that needs no missing expert, while the CPU reads
+    // those, and then `rest(l)`, everything else.
+    template<class Early,class Rest> void run(std::span<const VkCommandBuffer> all,size_t from,size_t to,Early&& early,Rest&& rest) {
         restore();
-        for(size_t begin=0;;) {
-            gpu.submit(std::span(all).subspan(begin));
-            gpu.wait();
-            const auto stopped=halt.as<uint32_t>()[0];
-            if(!stopped) break;
+        gpu.submit(all);
+        gpu.wait();
+        while(const auto stopped=halt.as<uint32_t>()[0]) {
             const size_t l=stopped-1;
             require(l>=from && l<to,"gpu: halted at a layer that was not asked for");
             ++halts;
-            const auto moved=arena.need(l,chosen(l));
-            auto r=layers[l-first].routes.as<uint32_t>();
-            for(size_t k=0;k<used;k++) r[k]=arena.place(l,r[2*used+k]);
-            begin=first_router+apart*(l-from);
-            all[begin]=moved?moved:nothing;       // (in the router's place, which has run)
             restore();
+            const VkCommandBuffer first_part=early(l);
+            gpu.submit({&first_part,1});
+            const auto moved=arena.need(l,chosen(l),true);
+            gpu.wait();
+            auto r=layers[l-first].routes.as<uint32_t>();
+            for(size_t k=0;k<used;k++) if(r[k]==Arena::absent) r[k]=arena.place(l,r[2*used+k])|late_mark;
+            std::vector<VkCommandBuffer> next{moved};
+            rest(l,next);
+            gpu.submit(next);
+            gpu.wait();
         }
         for(size_t l=from;l<to;l++) arena.touch(l,chosen(l));
     }
@@ -116,7 +122,10 @@ private:
             all.push_back(add?at.choose:at.choose_plain);
             all.push_back(add?at.apply:at.apply_alone);
         }
-        run(all,from,to,0,2);
+        run(all,from,to,[&](size_t l) {return layers[l-first].early;},[&](size_t l,auto& next) {
+            next.push_back(add?layers[l-first].late:layers[l-first].late_alone);
+            next.insert(next.end(),all.begin()+long(2*(l-from)+2),all.end());
+        });
     }
     // The router's part for many tokens, behind their norm.
     void choose_many(VkCommandBuffer c,size_t l,uint32_t tokens) {
@@ -199,7 +208,7 @@ public:
         score=gpu.kernel(spv::spv_m_score,3,12);
         score_many=gpu.kernel(spv::spv_m_score_many,3,12);
         route=gpu.kernel(spv::spv_m_router,6,16);
-        gate_up=gpu.kernel(spv::spv_m_gate_up,7,0);
+        gate_up=gpu.kernel(spv::spv_m_gate_up,7,4);
         down=gpu.kernel(spv::spv_m_down,5,4);
         gate_up_group=gpu.kernel(spv::spv_m_gate_up_group,7,0);
         down_group=gpu.kernel(spv::spv_m_down_group,5,0);
@@ -224,10 +233,8 @@ public:
         jobs=gpu.buffer((R/3+size.experts)*16);
         to_sum=gpu.set(sum,{&routes,&parts,&y});
         to_sum_state=gpu.set(sum,{&routes,&parts,&state});
-        for(auto c:{&scratch,&nothing}) {
-            *c=gpu.record();
-            gpu.finish(*c);
-        }
+        scratch=gpu.record();
+        gpu.finish(scratch);
 
         const auto floats=[&](const Tensor& t) {
             auto b=gpu.buffer(t.data.size());
@@ -263,6 +270,13 @@ public:
             at.choose_plain=recorded([&](auto c) {choose(c,l,true);});
             at.apply=recorded([&](auto c) {apply(c,l,true);});
             at.apply_alone=recorded([&](auto c) {apply(c,l,false);});
+            at.early=recorded([&](auto c) {
+                gpu.use(c,gate_up,at.to_gate_up);
+                gpu.push(c,gate_up,uint32_t(0));
+                dispatch(c,gate_up_step,false);
+            });
+            at.late=recorded([&](auto c) {apply(c,l,true,false,true);});
+            at.late_alone=recorded([&](auto c) {apply(c,l,false,false,true);});
         }
     }
     Experts(const Experts&)=delete;

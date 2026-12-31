@@ -19,7 +19,7 @@ void main() {
     uint lane = gl_LocalInvocationID.x % ROWS, part = gl_LocalInvocationID.x / ROWS, row = gl_WorkGroupID.x * ROWS + lane;
     float y = 0.0;
     for (uint e = part; e < 16u; e += PARTS) {
-        uint group = R[e] * SLOT + gl_WorkGroupID.x * DOWN, at = group + lane, side = group + 13u * ROWS;
+        uint group = (R[e] & ~LATE) * SLOT + gl_WorkGroupID.x * DOWN, at = group + lane, side = group + 13u * ROWS;
         uvec4 sxy = D[at + 12u * ROWS];
         uvec2 sz = D2[side * 2u + lane];
         vec2 d = unpackHalf2x16(D1[side * 4u + 2u * ROWS + lane]);

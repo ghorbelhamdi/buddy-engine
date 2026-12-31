@@ -37,7 +37,7 @@ struct ExpertsProbe {
             if(what<2) {e.choose(c,l,false,fixed); e.gpu.barrier(c);}
             auto& at=e.layers[l-e.first];
             if(what==0 || what==4) {e.apply(c,l,true,fixed); e.gpu.barrier(c);}
-            if(what==2) {e.gpu.use(c,e.gate_up,at.to_gate_up); e.dispatch(c,Experts::gate_up_step,fixed); e.gpu.barrier(c);}
+            if(what==2) {e.gpu.use(c,e.gate_up,at.to_gate_up); e.gpu.push(c,e.gate_up,uint32_t(0)); e.dispatch(c,Experts::gate_up_step,fixed); e.gpu.barrier(c);}
             if(what==3) {e.gpu.use(c,e.down,at.to_down_alone); e.gpu.push(c,e.down,uint32_t(0)); e.dispatch(c,Experts::down_step,fixed); e.gpu.barrier(c);}
         }
     }
@@ -57,7 +57,8 @@ struct LayersProbe {
             if(!rest) record([&](auto c) {L.attention(c,l,0);});
             else record([&](auto c) {L.choose(c,l,0);});
             if(rest && routed) record([&](auto c) {L.apply(c,l);});
-            e.run(all,l,l+(rest && routed),0,2);
+            const auto none=[&](size_t) {return all[0];};
+            e.run(all,l,l+(rest && routed),none,[](size_t,auto&) {throw std::runtime_error("halted with every expert in memory");});
             return;
         }
         L.gpu.restart(e.scratch);

@@ -35,7 +35,7 @@ private:
         std::array<VkCommandBuffer,2> unpack{};
     };
     struct Job {const Mapping* file; size_t offset; uint8_t* to;};   // a matrix
-    static constexpr size_t landing=24;           // experts between the file and their places, at most
+    static constexpr size_t landing=32;           // experts between the file and their places, at most
     Device& gpu;
     const Weights& weights;
     const size_t first,experts;
@@ -189,14 +189,14 @@ private:
         if(failure) bad=std::exchange(failure,nullptr);
         if(bad) std::rethrow_exception(bad);
     }
-    VkCommandBuffer place_all(size_t layer,std::span<const Load> loads) {
+    VkCommandBuffer place_all(size_t layer,std::span<const Load> loads,bool busy=false) {
         auto& l=at(layer);
         for(auto& x:loads) {
             leave(layer,x.place);
             l.holds[x.place]=x.expert;
             where(layer,x.expert)=x.place;
         }
-        try {return load(layer,loads);}
+        try {return load(layer,loads,busy);}
         catch(...) {forget(layer); throw;}
     }
     // The GPU's part for the experts that have landed there.
@@ -208,18 +208,18 @@ private:
     }
     // Reads them all; half of the landing places fill while the GPU empties the others. The last ones are left for the
     // command buffer it returns.
-    VkCommandBuffer load(size_t layer,std::span<const Load> loads) {
+    VkCommandBuffer load(size_t layer,std::span<const Load> loads,bool busy) {
         VkCommandBuffer last{};
         for(size_t n=0,side=0;n<loads.size();side^=1) {
             const auto part=loads.subspan(n,std::min(landing/2,loads.size()-n));
-            gpu.wait();                      // (for what empties this half)
+            if(!busy) gpu.wait();            // (for what empties this half)
             start(layer,part,side);
             if(last) gpu.submit({&last,1});
             finish();
             last=move(layer,part,side);
             n+=part.size();
         }
-        gpu.wait();
+        if(!busy) gpu.wait();
         return last;
     }
 public:
@@ -306,8 +306,9 @@ public:
         for(size_t i=0;i<n;i++) while(layers[i].room<target(i)) add_group(first+i);
     }
     // These experts of a layer, whichever others have to go. They are there once the command buffer it returns, if any,
-    // has run. The GPU must be idle.
-    VkCommandBuffer need(size_t layer,std::span<const uint32_t> ids) {
+    // has run. The GPU must be idle, or `busy` with work that touches none of the experts that are not among these; then
+    // there may be no more than half of the landing places' number of them.
+    VkCommandBuffer need(size_t layer,std::span<const uint32_t> ids,bool busy=false) {
         auto& l=at(layer);
         ++now;
         std::vector<Load> loads;
@@ -327,7 +328,8 @@ public:
         require(loads.size()<=free.size(),"more experts needed at once than the layer has room for");
         std::ranges::partial_sort(free,free.begin()+long(loads.size()));
         for(size_t i=0;i<loads.size();i++) loads[i].place=free[i].second;
-        const auto last=place_all(layer,loads);
+        require(!busy || loads.size()<=landing/2,"too many experts at once");
+        const auto last=place_all(layer,loads,busy);
         misses+=loads.size();
         seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
         return last;

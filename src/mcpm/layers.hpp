@@ -41,7 +41,9 @@ private:
         Device::Buffer norm,k,v;
         Dense query,gate,key,value,out,ffn_gate,ffn_up,ffn_down;
         VkDescriptorSet to_norm{},to_ffn_norm{},to_prep{},to_split{};
-        VkCommandBuffer up_to{};             // one token: the experts of the layer before, and this one up to its router
+        // for one token whose router halted here: the experts that are there; the others, and on to
+        // the next layer's router; and all that for a layer that does not halt
+        VkCommandBuffer early{},late{},onward{};
     };
     Device& gpu;
     const Weights& weights;
@@ -52,7 +54,7 @@ private:
     std::vector<Layer> layers;
     Dense output;
     VkDescriptorSet to_merge{},to_silu{},to_output_norm{};
-    VkCommandBuffer last_experts{},finish{};
+    VkCommandBuffer whole{},whole_scored{},finish{};   // one token: all layers; those and the output; the output
     std::vector<Device::Piece> pieces;
     std::vector<double> frequencies;
 
@@ -151,10 +153,11 @@ private:
         }
     }
     // The experts of one token; the shared one's down matrix beside the first half of the others.
-    void apply(VkCommandBuffer c,size_t l) {
+    void apply(VkCommandBuffer c,size_t l,bool late=false) {
         auto& e=experts.layers[l-size.first_expert_layer];
-        times(c,layers[l].ffn_down,0,true,0,width);
+        if(!late) times(c,layers[l].ffn_down,0,true,0,width);
         gpu.use(c,experts.gate_up,e.to_gate_up);
+        gpu.push(c,experts.gate_up,uint32_t(late));
         experts.dispatch(c,Step::gate_up_step,false);
         gpu.barrier(c);
         gpu.use(c,experts.down,e.to_down);
@@ -175,11 +178,12 @@ private:
     void one(bool score) {
         prepare(1);
         experts.counts[Step::split_step]={2,uint32_t(length/128+1),1};
-        std::vector<VkCommandBuffer> all;
-        for(size_t l=size.first_expert_layer;l<size.layers;l++) all.push_back(layers[l].up_to);
-        all.push_back(last_experts);
-        if(score) all.push_back(finish);
-        experts.run(all,size.first_expert_layer,size.layers,0,1);
+        experts.run({score?&whole_scored:&whole,1},size.first_expert_layer,size.layers,[&](size_t l) {return layers[l].early;},
+                    [&](size_t l,auto& next) {
+            next.push_back(layers[l].late);
+            for(++l;l<size.layers;l++) next.push_back(layers[l].onward);
+            if(score) next.push_back(finish);
+        });
     }
     void many(uint32_t tokens) {
         prepare(tokens);
@@ -277,25 +281,45 @@ public:
             a.to_prep=gpu.set(prep,{&queries,&new_keys,&new_values,&turn,&at,&halves,&a.k,&a.v});
             a.to_split=gpu.set(split,{&halves,&a.k,&a.v,&at,&experts.parts});
         }
-        // (few and large: each command buffer adds to the time a submission takes)
-        for(size_t l=size.first_expert_layer;l<size.layers;l++) layers[l].up_to=recorded([&](auto c) {
-            if(l==size.first_expert_layer) for(size_t i=0;i<l;i++) {
-                attention(c,i,0);
-                choose(c,i,0);
-            } else {
-                apply(c,l-1);
-                gpu.barrier(c);
-            }
-            attention(c,l,0);
-            choose(c,l,0);
-        });
-        last_experts=recorded([&](auto c) {apply(c,size.layers-1);});
+        const auto next_router=[&](auto c,size_t l) {        // from the experts of layer l
+            if(l+1==size.layers) return;
+            gpu.barrier(c);
+            attention(c,l+1,0);
+            choose(c,l+1,0);
+        };
+        for(size_t l=size.first_expert_layer;l<size.layers;l++) {
+            auto& a=layers[l];
+            a.early=recorded([&](auto c) {
+                times(c,a.ffn_down,0,true,0,width);
+                gpu.use(c,experts.gate_up,experts.layers[l-size.first_expert_layer].to_gate_up);
+                gpu.push(c,experts.gate_up,uint32_t(0));
+                experts.dispatch(c,Step::gate_up_step,false);
+            });
+            a.late=recorded([&](auto c) {apply(c,l,true); next_router(c,l);});
+            a.onward=recorded([&](auto c) {apply(c,l); next_router(c,l);});
+        }
         output_norm=floats(w.at("output_norm.weight"));
         to_output_norm=gpu.set(experts.norm,{&experts.state,&output_norm,&experts.h,&experts.x,&experts.xs,&experts.xl});
         output=matrix(w.at("output.weight"),Step::vocabulary,x,scores);
-        finish=recorded([&](auto c) {
+        const auto scored=[&](auto c) {
             normed(c,to_output_norm,0);
             times(c,output,0);
+        };
+        finish=recorded(scored);
+        // (one large command buffer: each one adds to the time a submission takes)
+        for(bool score:{false,true}) (score?whole_scored:whole)=recorded([&](auto c) {
+            for(size_t l=0;l<=size.first_expert_layer;l++) {
+                attention(c,l,0);
+                choose(c,l,0);
+            }
+            for(size_t l=size.first_expert_layer;l<size.layers;l++) {
+                apply(c,l);
+                next_router(c,l);
+            }
+            if(score) {
+                gpu.barrier(c);
+                scored(c);
+            }
         });
         for(size_t i=0;i<size.head/2;i++) frequencies.push_back(std::pow(double(size.theta),-double(i)/double(size.head/2)));
     }
