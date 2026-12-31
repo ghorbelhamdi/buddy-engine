@@ -76,6 +76,8 @@ own unpack_down m_unpack -DDOWN
 own score f32_matvec
 own score_many m_score
 own jobs m_jobs
+own gate_up_few m_gate_up_group -DNC=1u
+own down_few m_down_group -DNC=1u
 # dense matrices of four and six bits: one token, or as many tokens and rows a workgroup as were fastest for a few, for many
 own dense4 m_dense -DBITS=4
 own dense6 m_dense -DBITS=6

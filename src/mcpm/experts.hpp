@@ -15,6 +15,8 @@ namespace spv {
 #include "spv_m_down_group.inc"
 #include "spv_m_sum_group.inc"
 #include "spv_m_jobs.inc"
+#include "spv_m_gate_up_few.inc"
+#include "spv_m_down_few.inc"
 }
 // The routed experts of every layer on the GPU, the choice of the experts included.
 //
@@ -47,7 +49,7 @@ private:
     const Sizes& size;
     const size_t first;
     std::array<Counts,steps> counts;
-    Device::Kernel norm,score,score_many,route,gate_up,down,gate_up_group,down_group,sum,sort;
+    Device::Kernel norm,score,score_many,route,gate_up,down,gate_up_group,down_group,sum,sort,gate_up_few,down_few;
     Device::Buffer counts_now,halt,biases,given,h,x,xs,xl,scores,q,qs,parts,jobs,routes;
     std::vector<Layer> layers;
     VkDescriptorSet to_sum{},to_sum_state{};
@@ -238,7 +240,9 @@ public:
         gate_up_group=gpu.kernel(spv::spv_m_gate_up_group,7,0);
         down_group=gpu.kernel(spv::spv_m_down_group,5,0);
         sum=gpu.kernel(spv::spv_m_sum_group,3,4);
-        sort=gpu.kernel(spv::spv_m_jobs,3,12);
+        sort=gpu.kernel(spv::spv_m_jobs,2,4);
+        gate_up_few=gpu.kernel(spv::spv_m_gate_up_few,7,0);
+        down_few=gpu.kernel(spv::spv_m_down_few,5,0);
 
         constexpr size_t T=together,R=T*used;
         counts_now=gpu.buffer(most_sizes*sizeof(Counts),true);
@@ -285,7 +289,7 @@ public:
             at.to_down=gpu.set(down,{&at.routes,&q,&qs,&downs,&state});
             at.to_down_alone=gpu.set(down,{&at.routes,&q,&qs,&downs,&y});
             at.to_gate_up_group=gpu.set(gate_up_group,{&jobs,&x,&xs,&gates,&ups,&q,&qs});
-            at.to_sort=gpu.set(sort,{&at.routes,&jobs,&counts_now});
+            at.to_sort=gpu.set(sort,{&at.routes,&jobs});
             at.to_sum_few=gpu.set(sum,{&at.routes,&parts,&state});
             at.to_down_group=gpu.set(down_group,{&jobs,&q,&qs,&downs,&parts});
             const auto recorded=[&](auto&& steps) {

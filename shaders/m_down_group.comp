@@ -4,7 +4,9 @@
 #include "m_q3.glsl"
 // Many tokens: down h of one expert for up to NC of its routes and NR times 128 rows a workgroup, by the jobs of
 // m_gate_up_group.comp. The result of a route goes to its place.
-#define NC 3u
+#ifndef NC
+#define NC 3u            // (1: for m_jobs.comp)
+#endif
 #define NR 2u
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) readonly buffer Jb { uvec4 JOBS[]; };

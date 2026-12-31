@@ -7,7 +7,9 @@
 // gets). A job is an expert's place and up to 3 of its routes (token * 16 + rank; none: all bits set); h goes as int8 to the
 // route's place. All jobs are one dispatch: between dispatches this GPU waits for the last workgroup.
 // (Gate and up have loops of their own: in one, the kernel took eight times as long.)
-#define NC 3u
+#ifndef NC
+#define NC 3u            // (1: for m_jobs.comp)
+#endif
 #define NR 2u
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) readonly buffer Jb { uvec4 JOBS[]; };

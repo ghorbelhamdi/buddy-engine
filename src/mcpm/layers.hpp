@@ -70,7 +70,6 @@ private:
     static constexpr uint32_t most_few=Experts::few;
     struct Few {                             // the recorded steps for so many tokens
         std::vector<Counts> sizes;
-        uint32_t split_size=0;               // which of them grows with the text
         VkCommandBuffer whole{},finish{};
         std::vector<VkCommandBuffer> rest;   // by layer: from its experts to the next one's router
     };
@@ -124,7 +123,7 @@ private:
             const auto n=std::min(tokens-first,most);
             gpu.use(c,split,a.to_split);
             gpu.push(c,split,first);
-            if(way==Way::few) gpu.dispatch(c,experts.counts_now,0);      // (the first size is its own: see `recorded`)
+            if(way==Way::few) gpu.dispatch(c,experts.counts_now,0);      // (the first size is its own: see steps_for)
             else go(c,way,Step::split_step,2,blocks,n);
             gpu.barrier(c);
             gpu.use(c,merge,to_merge);
@@ -179,20 +178,19 @@ private:
         gpu.push(c,experts.down,uint32_t(1));
         experts.dispatch(c,Step::down_step,false);
     }
-    // The experts of a few tokens, each once for up to three of them.
+    // The experts of a few tokens.
     void apply_few(VkCommandBuffer c,size_t l,uint32_t tokens) {
         auto& e=experts.layers[l-size.first_expert_layer];
         times(c,layers[l].ffn_down,Way::few,tokens,true,0,width);
-        gpu.before_sizes_change(c);
         gpu.use(c,experts.sort,e.to_sort);
-        gpu.push(c,experts.sort,Counts{tokens,1,2});                     // (the second and third size are theirs)
+        gpu.push(c,experts.sort,tokens);
         go(c,Way::few,Step::once,1);
-        gpu.barrier_sizes(c);
-        gpu.use(c,experts.gate_up_group,e.to_gate_up_group);
-        gpu.dispatch(c,experts.counts_now,1);
         gpu.barrier(c);
-        gpu.use(c,experts.down_group,e.to_down_group);
-        gpu.dispatch(c,experts.counts_now,2);
+        gpu.use(c,experts.gate_up_few,e.to_gate_up_group);
+        go(c,Way::few,Step::once,512/256,tokens*16);
+        gpu.barrier(c);
+        gpu.use(c,experts.down_few,e.to_down_group);
+        go(c,Way::few,Step::once,width/256,tokens*16);
         gpu.barrier(c);
         gpu.use(c,experts.sum,e.to_sum_few);
         gpu.push(c,experts.sum,uint32_t(1));
@@ -205,8 +203,7 @@ private:
     const Few& steps_for(uint32_t tokens) {
         auto& f=few.at(tokens);
         if(f.whole) return f;
-        // (three sizes that change: with the text's length, and with the number of different experts)
-        f.sizes={{2,1,tokens},{512/256,0,1},{width/256,0,1}};
+        f.sizes={{2,0,tokens}};              // (the first one changes with the text's length: see attention)
         sizes=&f.sizes;
         const auto on=[&](auto c,size_t l) {
             apply_few(c,l,tokens);
