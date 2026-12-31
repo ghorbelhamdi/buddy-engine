@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "arena.hpp"
+#include "reference.hpp"
+
+namespace buddy::mcpm {
+namespace spv {
+#include "spv_m_norm.inc"
+#include "spv_m_score.inc"
+#include "spv_m_score_many.inc"
+#include "spv_m_router.inc"
+#include "spv_m_gate_up.inc"
+#include "spv_m_down.inc"
+#include "spv_m_gate_up_group.inc"
+#include "spv_m_down_group.inc"
+#include "spv_m_sum_group.inc"
+}
+// The routed experts of every layer on the GPU, the choice of the experts included.
+//
+// One token: a layer is two recorded command buffers, `choose` (input, router) and `apply` (the 16 experts). Those of
+// many layers go out in one submission. The router looks up where its experts are. If one is not in memory, it halts
+// the submission: every size after it is zero. The CPU reads what is missing, writes the places the router could not
+// find, and submits again from that layer's `apply`.
+// Many tokens: the CPU sorts the routes by expert after the router, so that an expert is read once for all its tokens.
+// With less room than experts it goes through them in parts.
+class Experts {
+public:
+    static constexpr size_t together=512;    // most tokens at once
+private:
+    friend struct ExpertsProbe;              // (tests/gpu_mcpm.cpp)
+    static constexpr uint32_t width=2048,used=16,hidden=512,record=3*used;   // record: places, weights, experts of a token
+    enum Step : uint32_t {norm_step,score_step,route_step,gate_up_step,down_step,steps};
+    using Counts=std::array<uint32_t,3>;
+    struct NormPush {float epsilon; uint32_t plain;};
+    struct RoutePush {uint32_t layer,experts; float scale; uint32_t sizes;};
+    struct Layer {
+        Device::Buffer norm,router,routes;
+        VkDescriptorSet to_norm{},to_plain{},to_score{},to_route{},to_gate_up{},to_down{},to_down_alone{};
+        VkDescriptorSet to_score_many{},to_route_many{},to_gate_up_group{},to_down_group{};
+        VkCommandBuffer choose{},apply{},choose_plain{},apply_alone{};
+    };
+    Device& gpu;
+    const Sizes& size;
+    const size_t first;
+    const std::array<Counts,steps> counts;
+    Device::Kernel norm,score,score_many,route,gate_up,down,gate_up_group,down_group,sum;
+    Device::Buffer counts_now,halt,biases,given,h,x,xs,xm,xl,scores,q,qs,qm,parts,sorted,routes;
+    std::vector<Layer> layers;
+    VkDescriptorSet to_sum{};
+    VkCommandBuffer scratch{};
+
+    void dispatch(VkCommandBuffer c,Step s,bool fixed) {
+        if(fixed) gpu.dispatch(c,counts[s][0],counts[s][1]);
+        else gpu.dispatch(c,counts_now,s);
+    }
+    // fixed: the sizes are in the commands, and nothing can stop them (to measure what the other way costs)
+    void choose(VkCommandBuffer c,size_t l,bool plain,bool fixed=false) {
+        auto& at=layers[l-first];
+        gpu.use(c,norm,plain?at.to_plain:at.to_norm);
+        gpu.push(c,norm,NormPush{size.epsilon,plain});
+        dispatch(c,norm_step,fixed);
+        gpu.barrier(c);
+        gpu.use(c,score,at.to_score);
+        gpu.push(c,score,Counts{uint32_t(size.experts),width,1});
+        dispatch(c,score_step,fixed);
+        gpu.barrier(c);
+        gpu.use(c,route,at.to_route);
+        gpu.push(c,route,RoutePush{uint32_t(l),uint32_t(size.experts),size.scale,fixed?0u:uint32_t(steps)});
+        dispatch(c,route_step,fixed);
+        if(fixed) gpu.barrier(c);
+        else gpu.barrier_sizes(c);
+    }
+    void apply(VkCommandBuffer c,size_t l,bool add,bool fixed=false) {
+        auto& at=layers[l-first];
+        gpu.use(c,gate_up,at.to_gate_up);
+        dispatch(c,gate_up_step,fixed);
+        gpu.barrier(c);
+        gpu.use(c,down,add?at.to_down:at.to_down_alone);
+        gpu.push(c,down,uint32_t(add));
+        dispatch(c,down_step,fixed);
+    }
+    void restore() {
+        std::ranges::copy(std::as_bytes(std::span(counts)),std::as_writable_bytes(counts_now.as<uint32_t>()).begin());
+        halt.as<uint32_t>()[0]=0;
+    }
+    std::span<const uint32_t> chosen(size_t l) const {return layers[l-first].routes.as<uint32_t>().subspan(2*used,used);}
+    // Layers from..to-1 for one token.
+    void step(size_t from,size_t to,bool add) {
+        std::vector<VkCommandBuffer> all;
+        for(size_t l=from;l<to;l++) {
+            auto& at=layers[l-first];
+            all.push_back(add?at.choose:at.choose_plain);
+            all.push_back(add?at.apply:at.apply_alone);
+        }
+        restore();
+        for(size_t begin=0;;) {
+            gpu.submit(std::span(all).subspan(begin));
+            gpu.wait();
+            const auto stopped=halt.as<uint32_t>()[0];
+            if(!stopped) break;
+            const size_t l=stopped-1;
+            require(l>=from && l<to,"gpu: halted at a layer that was not asked for");
+            ++halts;
+            arena.need(l,chosen(l));
+            auto r=layers[l-first].routes.as<uint32_t>();
+            for(size_t k=0;k<used;k++) r[k]=arena.place(l,r[2*used+k]);
+            begin=2*(l-from)+1;
+            restore();
+        }
+        for(size_t l=from;l<to;l++) arena.touch(l,chosen(l));
+    }
+    // Inputs in `given` as they are, sums to y.
+    void group(size_t l,size_t tokens) {
+        auto& at=layers[l-first];
+        const auto n=uint32_t(tokens);
+        gpu.restart(scratch);
+        gpu.use(scratch,norm,at.to_plain);
+        gpu.push(scratch,norm,NormPush{size.epsilon,1});
+        gpu.dispatch(scratch,n);
+        gpu.barrier(scratch);
+        gpu.use(scratch,score_many,at.to_score_many);
+        gpu.push(scratch,score_many,Counts{uint32_t(size.experts),width,8});
+        gpu.dispatch(scratch,counts[score_step][0],(n+7)/8);
+        gpu.barrier(scratch);
+        gpu.use(scratch,route,at.to_route_many);
+        gpu.push(scratch,route,RoutePush{uint32_t(l),uint32_t(size.experts),size.scale,0});
+        gpu.dispatch(scratch,n);
+        gpu.finish(scratch);
+        gpu.submit({&scratch,1});
+        gpu.wait();
+
+        const auto r=routes.as<uint32_t>();
+        auto list=sorted.as<uint32_t>();
+        std::vector<uint32_t> count(size.experts),begin(size.experts);
+        for(size_t t=0;t<tokens;t++) for(size_t k=0;k<used;k++) ++count.at(r[t*record+2*used+k]);
+        std::exclusive_scan(count.begin(),count.end(),begin.begin(),0u);
+        auto end=begin;
+        for(uint32_t t=0;t<n;t++) for(uint32_t k=0;k<used;k++) list[end[r[t*record+2*used+k]]++]=t*used+k;
+        // those in memory first: nothing is read that is there
+        std::vector<uint32_t> order;
+        for(uint32_t e=0;e<size.experts;e++) if(count[e]) order.push_back(e);
+        std::ranges::stable_partition(order,[&](uint32_t e) {return arena.holds(l,e);});
+        for(size_t from=0;from<order.size();) {
+            const auto part=std::span(order).subspan(from,std::min(arena.room(l),order.size()-from));
+            arena.need(l,part);
+            from+=part.size();
+            gpu.restart(scratch);
+            for(bool second:{false,true}) {
+                const auto& kernel=second?down_group:gate_up_group;
+                gpu.use(scratch,kernel,second?at.to_down_group:at.to_gate_up_group);
+                for(auto e:part) {
+                    gpu.push(scratch,kernel,Counts{arena.place(l,e),begin[e],count[e]});
+                    gpu.dispatch(scratch,second?width/128:hidden/32,(count[e]+3)/4);
+                }
+                gpu.barrier(scratch);
+            }
+            if(from==order.size()) {
+                gpu.use(scratch,sum,to_sum);
+                gpu.push(scratch,sum,uint32_t(0));
+                gpu.dispatch(scratch,width/256,n);
+            }
+            gpu.finish(scratch);
+            gpu.submit({&scratch,1});
+            gpu.wait();
+        }
+    }
+public:
+    Arena& arena;
+    Device::Buffer state,y;                  // [token][2048]: a token's state through the layers; sums alone
+    uint64_t halts=0;
+
+    Experts(Device& g,const Weights& w,Arena& a):gpu(g),size(w.sizes),first(size.first_expert_layer),
+        counts{{{1,1,1},{uint32_t(size.experts+3)/4,1,1},{1,1,1},{hidden/32,used,1},{width/32,1,1}}},arena(a) {
+        norm=gpu.kernel(spv::spv_m_norm,7,8);
+        score=gpu.kernel(spv::spv_m_score,3,12);
+        score_many=gpu.kernel(spv::spv_m_score_many,3,12);
+        route=gpu.kernel(spv::spv_m_router,6,16);
+        gate_up=gpu.kernel(spv::spv_m_gate_up,9,0);
+        down=gpu.kernel(spv::spv_m_down,6,4);
+        gate_up_group=gpu.kernel(spv::spv_m_gate_up_group,9,12);
+        down_group=gpu.kernel(spv::spv_m_down_group,6,12);
+        sum=gpu.kernel(spv::spv_m_sum_group,3,4);
+
+        constexpr size_t T=together,R=T*used;
+        counts_now=gpu.buffer(sizeof counts,true);
+        halt=gpu.buffer(4);
+        biases=gpu.buffer(size.layers*size.experts*4);
+        given=gpu.buffer(T*width*4);
+        state=gpu.buffer(T*width*4);
+        y=gpu.buffer(T*width*4);
+        h=gpu.buffer(T*width*4);
+        x=gpu.buffer(T*width);
+        xs=gpu.buffer(T*width/32*4);
+        xm=gpu.buffer(T*width/16*4);
+        xl=gpu.buffer(T*width/32*4);
+        scores=gpu.buffer(T*size.experts*4);
+        routes=gpu.buffer(T*record*4);
+        q=gpu.buffer(R*hidden);
+        qs=gpu.buffer(R*hidden/32*4);
+        qm=gpu.buffer(R*hidden/16*4);
+        parts=gpu.buffer(R*width*4);
+        sorted=gpu.buffer(R*4);
+        to_sum=gpu.set(sum,{&routes,&parts,&y});
+        scratch=gpu.record();
+        gpu.finish(scratch);
+
+        const auto floats=[&](const Tensor& t) {
+            auto b=gpu.buffer(t.data.size());
+            std::ranges::copy(t.data,b.data);
+            return b;
+        };
+        for(size_t l=first;l<size.layers;l++) {
+            const auto bias=centred(row(w.at(l,"exp_probs_b.bias")));
+            std::ranges::copy(bias,biases.as<float>().begin()+long(l*size.experts));
+            auto& at=layers.emplace_back();
+            at.norm=floats(w.at(l,"ffn_norm.weight"));
+            at.router=floats(w.at(l,"ffn_gate_inp.weight"));
+            at.routes=gpu.buffer(record*4);
+            const auto &gates=arena.stack(l,Part::gate),&ups=arena.stack(l,Part::up),&downs=arena.stack(l,Part::down);
+            at.to_norm=gpu.set(norm,{&state,&at.norm,&h,&x,&xs,&xm,&xl});
+            at.to_plain=gpu.set(norm,{&given,&at.norm,&h,&x,&xs,&xm,&xl});
+            at.to_score=gpu.set(score,{&at.router,&h,&scores});
+            at.to_score_many=gpu.set(score_many,{&at.router,&h,&scores});
+            at.to_route=gpu.set(route,{&scores,&biases,&arena.places,&at.routes,&halt,&counts_now});
+            at.to_route_many=gpu.set(route,{&scores,&biases,&arena.places,&routes,&halt,&counts_now});
+            at.to_gate_up=gpu.set(gate_up,{&at.routes,&x,&xs,&xm,&gates,&ups,&q,&qs,&qm});
+            at.to_down=gpu.set(down,{&at.routes,&q,&qs,&qm,&downs,&state});
+            at.to_down_alone=gpu.set(down,{&at.routes,&q,&qs,&qm,&downs,&y});
+            at.to_gate_up_group=gpu.set(gate_up_group,{&sorted,&x,&xs,&xm,&gates,&ups,&q,&qs,&qm});
+            at.to_down_group=gpu.set(down_group,{&sorted,&q,&qs,&qm,&downs,&parts});
+            const auto recorded=[&](auto&& steps) {
+                const auto c=gpu.record();
+                steps(c);
+                gpu.finish(c);
+                return c;
+            };
+            at.choose=recorded([&](auto c) {choose(c,l,false);});
+            at.choose_plain=recorded([&](auto c) {choose(c,l,true);});
+            at.apply=recorded([&](auto c) {apply(c,l,true);});
+            at.apply_alone=recorded([&](auto c) {apply(c,l,false);});
+        }
+    }
+    Experts(const Experts&)=delete;
+
+    // Of every token, the weighted sum of its experts of this layer. The inputs are normed already.
+    Batch operator()(size_t layer,const Batch& inputs) {
+        require(layer>=first && layer<size.layers && !inputs.empty(),"no such experts");
+        Batch out;
+        for(size_t at=0;at<inputs.size();at+=together) {
+            const size_t n=std::min(together,inputs.size()-at);
+            for(size_t t=0;t<n;t++) std::ranges::copy(inputs[at+t],given.as<float>().begin()+long(t*width));
+            if(n==1) step(layer,layer+1,false);
+            else group(layer,n);
+            const auto sums=y.as<float>();
+            for(size_t t=0;t<n;t++) out.emplace_back(sums.begin()+long(t*width),sums.begin()+long((t+1)*width));
+        }
+        return out;
+    }
+    // One token's state, in `state`, through the experts of these layers and nothing else: x += experts(norm(x)).
+    void through(size_t from,size_t to) {
+        require(from>=first && from<to && to<=size.layers,"no such experts");
+        step(from,to,true);
+    }
+};
+}

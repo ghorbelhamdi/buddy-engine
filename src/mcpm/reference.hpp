@@ -4,6 +4,13 @@
 #include "../forward.hpp"
 
 namespace buddy::mcpm {
+// All the biases of a layer are near 200 and differ by less than 1, which costs the scores beside them most of their
+// bits. Without the mean the order of the sums is the same.
+inline Vec centred(Vec v) {
+    const double mean=std::accumulate(v.begin(),v.end(),0.0)/double(v.size());
+    for(auto& x:v) x=float(double(x)-mean);
+    return v;
+}
 // What a text leaves behind: a rotated key and a value for every key head, layer and token.
 struct Sequence {
     std::vector<std::array<Vec,2>> layers;
@@ -32,13 +39,6 @@ class Reference {
     std::vector<Vec> biases;                 // of the expert choice, by layer
     std::vector<double> frequencies;
 
-    // All the biases of a layer are near 200 and differ by less than 1, which costs the scores beside them most of their
-    // bits. Without the mean the order of the sums is the same.
-    static Vec centred(Vec v) {
-        const double mean=std::accumulate(v.begin(),v.end(),0.0)/double(v.size());
-        for(auto& x:v) x=float(double(x)-mean);
-        return v;
-    }
     Batch times(const Tensor& matrix,const Batch& x) const {
         if(!round || matrix.type==0) return project(matrix,x);
         auto rounded=x;
@@ -133,6 +133,15 @@ class Reference {
         return routes;
     }
     Batch experts(size_t layer,const Batch& h) {
+        const auto shared=[&] {
+            return block(weights.at(layer,"ffn_gate_shexp.weight"),weights.at(layer,"ffn_up_shexp.weight"),
+                         weights.at(layer,"ffn_down_shexp.weight"),h);
+        };
+        if(routed) {
+            auto y=routed(layer,h);
+            add(y,shared());
+            return y;
+        }
         const auto routes=choose(layer,h);
         if(on_routes) on_routes(layer,routes);
         struct Work {std::vector<size_t> tokens; Batch out;};
@@ -160,8 +169,7 @@ class Reference {
             const float by=std::find_if(routes[t].begin(),routes[t].end(),[&](auto& r) {return r.expert==e;})->weight;
             for(size_t i=0;i<size.width;i++) y[t][i]+=by*work[e].out[n][i];
         }
-        add(y,block(weights.at(layer,"ffn_gate_shexp.weight"),weights.at(layer,"ffn_up_shexp.weight"),
-                    weights.at(layer,"ffn_down_shexp.weight"),h));
+        add(y,shared());
         return y;
     }
     Batch read(std::span<const uint32_t> ids) {
@@ -186,6 +194,8 @@ public:
     std::function<void(const Tensor&,Output)> round;
     std::function<void(size_t layer,bool whole,Batch&)> on_state;
     std::function<void(size_t layer,const std::vector<Routes>&)> on_routes;
+    // Another path for the routed experts: the weighted sum of its experts for every token, from the normed inputs.
+    std::function<Batch(size_t layer,const Batch&)> routed;
 
     explicit Reference(const Weights& w):weights(w),size(w.sizes),biases(size.layers) {
         for(size_t l=size.first_expert_layer;l<size.layers;l++) biases[l]=centred(row(w.at(l,"exp_probs_b.bias")));

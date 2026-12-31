@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Many tokens: y = (y +) the sum over a token's 16 routes of weight * its result. A workgroup takes 256 rows of a token.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Rb { uint R[]; };
+layout(set=0,binding=1,std430) readonly buffer Pb { vec4 PART[]; };
+layout(set=0,binding=2,std430) buffer Yb { vec4 Y[]; };
+layout(push_constant) uniform P { uint add; } p;
+void main() {
+    uint t = gl_WorkGroupID.y, at = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    vec4 y = vec4(0.0);
+    [[unroll]] for (uint k = 0u; k < 16u; k++) y += uintBitsToFloat(R[t * 48u + 16u + k]) * PART[(t * 16u + k) * 512u + at];
+    Y[t * 512u + at] = p.add != 0u ? Y[t * 512u + at] + y : y;
+}

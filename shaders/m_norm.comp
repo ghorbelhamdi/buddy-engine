@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// The input of a block: RMS norm of the state with the layer's weights (or the vector as it is), as floats and as int8 in
+// groups of 32 with their sums over 16 and 32. A workgroup a token.
+#define W 2048u
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Ib { vec4 I[]; };
+layout(set=0,binding=1,std430) readonly buffer Nb { vec4 N[]; };
+layout(set=0,binding=2,std430) writeonly buffer Hb { vec4 H[]; };
+layout(set=0,binding=3,std430) writeonly buffer Xb { uint X[]; };
+layout(set=0,binding=4,std430) writeonly buffer XSb { float XS[]; };
+layout(set=0,binding=5,std430) writeonly buffer XMb { int XM[]; };
+layout(set=0,binding=6,std430) writeonly buffer XLb { int XL[]; };
+layout(push_constant) uniform P { float epsilon; uint plain; } p;
+shared float red[256];
+shared int sums[256];
+void main() {
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, at = t * (W / 4u) + lane * 2u;   // 8 values a lane, 4 lanes a group
+    vec4 a = I[at], b = I[at + 1u];
+    if (p.plain == 0u) {
+        red[lane] = dot(a, a) + dot(b, b);
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) { if (lane < s) red[lane] += red[lane + s]; barrier(); }
+        float by = inversesqrt(red[0] / float(W) + p.epsilon);
+        a *= by * N[lane * 2u]; b *= by * N[lane * 2u + 1u];
+        barrier();
+    }
+    H[at] = a; H[at + 1u] = b;
+    vec4 m = max(abs(a), abs(b));
+    red[lane] = max(max(m.x, m.y), max(m.z, m.w));
+    barrier();
+    uint f = lane & ~3u;
+    float d = max(max(red[f], red[f + 1u]), max(red[f + 2u], red[f + 3u])) / 127.0;
+    int sum = 0;
+    [[unroll]] for (uint w = 0u; w < 2u; w++) {
+        uint packed = 0u;
+        vec4 v = w == 0u ? a : b;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            int q = d > 0.0 ? int(clamp(sign(v[k]) * floor(abs(v[k]) / d + 0.5), -127.0, 127.0)) : 0;
+            sum += q; packed |= (uint(q) & 255u) << (8u * k);
+        }
+        X[t * (W / 4u) + lane * 2u + w] = packed;
+    }
+    sums[lane] = sum;
+    barrier();
+    if ((lane & 1u) == 0u) XM[t * (W / 16u) + lane / 2u] = sums[lane] + sums[lane + 1u];
+    if ((lane & 3u) == 0u) {
+        XS[t * (W / 32u) + lane / 4u] = d;
+        XL[t * (W / 32u) + lane / 4u] = sums[lane] + sums[lane + 1u] + sums[lane + 2u] + sums[lane + 3u];
+    }
+}

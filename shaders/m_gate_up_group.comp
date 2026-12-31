@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "m_q3.glsl"
+// Many tokens: one expert over the tokens that use it, 4 of them and 32 rows a workgroup, so that its weights are read
+// once for four. Routes (token * 16 + rank) come sorted by expert; h and its int8 go to the route's place.
+// (Gate and up have loops of their own: in one, the kernel took eight times as long.)
+#define ROWS 32u
+#define LANES 4u
+#define T 4u
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Lb { uint ROUTES[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };
+layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=3,std430) readonly buffer XMb { int XM[]; };
+layout(set=0,binding=4,std430) readonly buffer Gb { uvec4 G[]; };
+layout(set=0,binding=5,std430) readonly buffer Ub { uvec4 U[]; };
+layout(set=0,binding=6,std430) writeonly buffer Qb { uint Q[]; };
+layout(set=0,binding=7,std430) writeonly buffer QSb { float QS[]; };
+layout(set=0,binding=8,std430) writeonly buffer QMb { int QM[]; };
+layout(push_constant) uniform P { uint place; uint first; uint count; } p;
+shared vec2 red[T][ROWS * LANES];
+shared float h[T][ROWS];
+shared int hq[T][ROWS];
+#define WORD(M, i) M[(i) >> 2u][(i) & 3u]
+#define ADD_BLOCK(M, sum) { \
+    uint at = slot + (row * 8u + b) * 6u, word = side + row * 28u + (b >> 1u) * 7u, w = word + (b & 1u) * 3u; \
+    uvec4 high0 = M[at + 4u], high1 = M[at + 5u]; \
+    uvec3 s = uvec3(WORD(M, w), WORD(M, w + 1u), WORD(M, w + 2u)); \
+    vec2 both = unpackHalf2x16(WORD(M, word + 6u)); \
+    float d = (b & 1u) == 0u ? both.x : both.y; \
+    [[unroll]] for (uint n = 0u; n < 2u; n++) { \
+        uvec4 low0 = M[at + 2u * n], low1 = M[at + 2u * n + 1u]; \
+        [[unroll]] for (uint k = 0u; k < 4u; k++) { \
+            uint g = n * 8u + 2u * k; \
+            uvec4 c0 = codes(low0, high0, n, k), c1 = codes(low1, high1, n, k); \
+            float f0 = d * float(scale(s, g)), f1 = d * float(scale(s, g + 1u)); \
+            [[unroll]] for (uint t = 0u; t < T; t++) { \
+                uint x = (route[t] / 16u) * 128u + b * 16u + g; \
+                sum[t] += XS[x / 2u] * (f0 * float(dot16(c0, X[x]) - 4 * XM[x]) + f1 * float(dot16(c1, X[x + 1u]) - 4 * XM[x + 1u])); \
+            } \
+        } \
+    } }
+void main() {
+    uint lane = gl_LocalInvocationID.x, l = lane % LANES, row = gl_WorkGroupID.x * ROWS + lane / LANES;
+    uint slot = p.place * SLOT, side = slot * 4u + SIDE, route[T];
+    float gate[T], up[T];
+    // (places past the last route repeat it: the same values are written twice)
+    [[unroll]] for (uint t = 0u; t < T; t++) { route[t] = ROUTES[p.first + min(gl_WorkGroupID.y * T + t, p.count - 1u)]; gate[t] = 0.0; up[t] = 0.0; }
+    for (uint b = l; b < 8u; b += LANES) ADD_BLOCK(G, gate)
+    for (uint b = l; b < 8u; b += LANES) ADD_BLOCK(U, up)
+    [[unroll]] for (uint t = 0u; t < T; t++) red[t][lane] = vec2(gate[t], up[t]);
+    barrier();
+    for (uint s = LANES / 2u; s > 0u; s >>= 1u) { if (l < s) [[unroll]] for (uint t = 0u; t < T; t++) red[t][lane] += red[t][lane + s]; barrier(); }
+    if (lane < ROWS) [[unroll]] for (uint t = 0u; t < T; t++) { vec2 v = red[t][lane * LANES]; h[t][lane] = v.y * silu(v.x); }
+    barrier();
+    if (lane < 8u) [[unroll]] for (uint t = 0u; t < T; t++) {
+        float peak = 0.0;
+        for (uint i = 0u; i < 32u; i++) peak = max(peak, abs(h[t][i]));
+        float d = peak / 127.0;
+        uint word = 0u, group = route[t] * 16u + gl_WorkGroupID.x;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) { int q = to_int8(h[t][lane * 4u + k], d); hq[t][lane * 4u + k] = q; word |= (uint(q) & 255u) << (8u * k); }
+        Q[group * 8u + lane] = word;
+        if (lane == 0u) QS[group] = d;
+    }
+    barrier();
+    if (lane < 2u) [[unroll]] for (uint t = 0u; t < T; t++) {
+        int m = 0;
+        for (uint i = 0u; i < 16u; i++) m += hq[t][lane * 16u + i];
+        QM[(route[t] * 16u + gl_WorkGroupID.x) * 2u + lane] = m;
+    }
+}

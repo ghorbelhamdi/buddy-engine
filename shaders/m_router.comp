@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// The 16 experts of a token, a workgroup each: chosen by sigmoid(score) + bias, highest first, ties to the lower number.
+// Their weights are the sigmoids alone over their sum, times a factor. Then their places in memory. If one is not there,
+// this layer writes its number to HALT and sets the sizes of all dispatches that follow it to zero: the rest of the
+// submission does nothing, and the CPU goes on from here when it has read the expert.
+layout(local_size_x=256) in;
+layout(set=0,binding=0,std430) readonly buffer Sb { float S[]; };        // [token][expert]
+layout(set=0,binding=1,std430) readonly buffer Bb { float BIAS[]; };     // [layer][expert], without the layer's mean
+layout(set=0,binding=2,std430) readonly buffer Lb { uint PLACE[]; };     // [layer][expert]
+layout(set=0,binding=3,std430) writeonly buffer Rb { uint R[]; };        // [token] places 0..15, weights 16..31, experts 32..47
+layout(set=0,binding=4,std430) buffer Hb { uint HALT; };                 // layer + 1, 0: none
+layout(set=0,binding=5,std430) writeonly buffer Cb { uint SIZE[]; };     // three a dispatch
+layout(push_constant) uniform P { uint layer; uint experts; float scale; uint sizes; } p;   // sizes: how many to clear, 0: never halt
+shared float share[256];
+shared float key[256];
+shared uint chosen[16];
+void main() {
+    uint e = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, base = p.layer * p.experts;
+    if (e < p.experts) {
+        share[e] = 1.0 / (1.0 + exp(-S[t * p.experts + e]));
+        key[e] = share[e] + BIAS[base + e];
+    }
+    barrier();
+    if (e < p.experts) {
+        uint rank = 0u;
+        float mine = key[e];
+        for (uint j = 0u; j < p.experts; j++) { float k = key[j]; rank += (k > mine || (k == mine && j < e)) ? 1u : 0u; }
+        if (rank < 16u) chosen[rank] = e;
+    }
+    barrier();
+    if (e == 0u) {
+        float total = 1e-20;
+        bool there = true;
+        for (uint k = 0u; k < 16u; k++) total += share[min(chosen[k], p.experts - 1u)];
+        for (uint k = 0u; k < 16u; k++) {
+            uint c = min(chosen[k], p.experts - 1u), place = PLACE[base + c];   // (scores that are no numbers leave gaps)
+            R[t * 48u + k] = place;
+            R[t * 48u + 16u + k] = floatBitsToUint(p.scale * share[c] / total);
+            R[t * 48u + 32u + k] = c;
+            there = there && place != 0xffffffffu;
+        }
+        if (!there && p.sizes > 0u) {
+            HALT = p.layer + 1u;
+            for (uint i = 0u; i < 3u * p.sizes; i++) SIZE[i] = 0u;
+        }
+    }
+}

@@ -64,3 +64,12 @@ done
 for s in attn_prompt prompt_q5_pairs prompt_q5_short prompt_q4 prompt_q5 prompt_q8 prompt_f32 delta_conv8 delta_rec8 delta_finish; do
     sed -i '1i// SPDX-License-Identifier: Apache-2.0' "src/spv_$s.inc"
 done
+# MiniCPM5 (src/mcpm)
+own() {   # name, shader, options
+    name=$1; shader=$2; shift 2
+    glslangValidator -V --target-env vulkan1.3 -Ishaders "$@" --vn "spv_m_$name" "shaders/$shader.comp" -o "src/mcpm/spv_m_$name.inc" >/dev/null
+    sed -i '1i// SPDX-License-Identifier: Apache-2.0' "src/mcpm/spv_m_$name.inc"
+}
+for s in norm router gate_up down gate_up_group down_group sum_group; do own $s m_$s; done
+own score f32_matvec
+own score_many f32_matvec -DNC=8 -DPROMPT

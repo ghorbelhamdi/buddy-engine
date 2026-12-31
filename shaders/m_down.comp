@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "m_q3.glsl"
+// One token: y = (y +) the sum over its 16 experts of weight * down h. A row's two lanes take eight experts each and add
+// them weighted: no partial results in memory.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Rb { uint R[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };
+layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
+layout(set=0,binding=3,std430) readonly buffer XMb { int XM[]; };
+layout(set=0,binding=4,std430) readonly buffer Db { uvec4 D[]; };
+layout(set=0,binding=5,std430) buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint add; } p;
+shared float red[64];
+void main() {
+    uint lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * 32u + lane / 2u;
+    float y = 0.0;
+    for (uint e = lane % 2u; e < 16u; e += 2u) {
+        uint slot = R[e] * SLOT, word = slot * 4u + SIDE + row * 7u, o = word & 3u;
+        uvec4 s0 = D[word >> 2u], s1 = D[(word >> 2u) + 1u];
+        uint t[7];
+        if (o == 0u) t = uint[7](s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z);
+        else if (o == 1u) t = uint[7](s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w);
+        else {
+            uvec4 s2 = D[(word >> 2u) + 2u];
+            if (o == 2u) t = uint[7](s0.z, s0.w, s1.x, s1.y, s1.z, s1.w, s2.x);
+            else t = uint[7](s0.w, s1.x, s1.y, s1.z, s1.w, s2.x, s2.y);
+        }
+        vec2 d = unpackHalf2x16(t[6]);
+        float sum = 0.0;
+        [[unroll]] for (uint b = 0u; b < 2u; b++) {
+            uint at = slot + (row * 2u + b) * 6u;
+            uvec3 s = b == 0u ? uvec3(t[0], t[1], t[2]) : uvec3(t[3], t[4], t[5]);
+            uvec4 high0 = D[at + 4u], high1 = D[at + 5u];
+            [[unroll]] for (uint n = 0u; n < 2u; n++) {
+                uvec4 low0 = D[at + 2u * n], low1 = D[at + 2u * n + 1u];
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint g = n * 8u + 2u * k, x = e * 32u + b * 16u + g;
+                    sum += d[b] * XS[x / 2u] * float(scale(s, g) * (dot16(codes(low0, high0, n, k), X[x]) - 4 * XM[x])
+                                                   + scale(s, g + 1u) * (dot16(codes(low1, high1, n, k), X[x + 1u]) - 4 * XM[x + 1u]));
+                }
+            }
+        }
+        y += uintBitsToFloat(R[16u + e]) * sum;
+    }
+    red[lane] = y;
+    barrier();
+    if (lane % 2u == 0u) { y += red[lane + 1u]; Y[row] = p.add != 0u ? Y[row] + y : y; }
+}
