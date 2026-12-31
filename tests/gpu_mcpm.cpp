@@ -539,7 +539,7 @@ static void loss(const Weights& w,std::span<char*> budgets) {
                         std::copy_n(states.begin()+long(t*2048),2048,LayersProbe::states(L).begin());
                         LayersProbe::output(L);
                     }
-                    const auto q=L.scores.as<float>();
+                    const auto q=L.scores.as<float>().first(w.sizes.vocabulary);
                     const double top=*std::ranges::max_element(q);
                     double total=0;
                     for(auto a:q) total+=std::exp(a-top);
