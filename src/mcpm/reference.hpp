@@ -74,13 +74,15 @@ class Reference {
     Batch attention(size_t layer,const Batch& h) {
         const size_t before=sequence.length,keys=size.key_heads*size.head,sharing=size.heads/size.key_heads;
         auto q=times(weights.at(layer,"attn_q.weight"),h),k=times(weights.at(layer,"attn_k.weight"),h);
-        const auto v=times(weights.at(layer,"attn_v.weight"),h),gate=times(weights.at(layer,"attn_gate.weight"),h);
+        auto v=times(weights.at(layer,"attn_v.weight"),h);
+        const auto gate=times(weights.at(layer,"attn_gate.weight"),h);
         auto& [all_k,all_v]=sequence.layers[layer];
         all_k.resize(before*keys);
         all_v.resize(before*keys);
         for(size_t t=0;t<h.size();t++) {
             rotate(q[t],before+t);
             rotate(k[t],before+t);
+            if(store) for(auto x:{&q[t],&k[t],&v[t]}) store(*x);
             all_k.insert(all_k.end(),k[t].begin(),k[t].end());
             all_v.insert(all_v.end(),v[t].begin(),v[t].end());
         }
@@ -192,6 +194,7 @@ public:
     // For tests: the inputs of a stored matrix before they are used (empty: as they are); the states of the tokens after a
     // layer's attention and after the layer, which it may change; the experts of the tokens.
     std::function<void(const Tensor&,Output)> round;
+    std::function<void(Output)> store;       // a token's queries, keys and values before attention uses them
     std::function<void(size_t layer,bool whole,Batch&)> on_state;
     std::function<void(size_t layer,const std::vector<Routes>&)> on_routes;
     // Another path for the routed experts: the weighted sum of its experts for every token, from the normed inputs.

@@ -1,27 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // MiniCPM5's expert matrices, rows of three-bit weights (src/mcpm/arena.hpp, Slot), times int8 inputs.
 //
-// A block of 256 weights is 6 uvec4: low0 (4), high (2). Weight i of a half block of 128 sits in byte i % 32: bits
-// 2 * (i / 32) of the low bytes; its high bit is bit 4 * half + i / 32 of the high bytes. So 32 weights are one mask
-// and one shift of two uvec4. Behind the 4096 blocks, for every two of them, 7 words: 3 of scales each, two half floats.
-// value = d * (scale6 - 32) * (code - 4), a scale for 16 weights.
+// 128 rows lie side by side, a lane of a workgroup each: the n-th 16 bytes of all of them, then the next. So every load of
+// a workgroup is one stretch of memory, and all lanes use the same inputs at the same time.
 //
-// Inputs: X int8, XS a scale for 32 of them, XM their sums over 16.
+// 128 weights are 3 uvec4 a, b, c, eight weights in the same byte of the three. Most sit in the upper bits of a byte after
+// at most one shift, as signed numbers: a byte is 32 * weight, with weights from -4 to 3, and no sum of the inputs is needed.
+// Behind a row's codes the scales, 6-bit signed numbers, one for 16 weights: 5 in each of 3 words a block of 256, the last
+// one in the words' upper two bits. Then a half float a block. value = d * scale * weight.
+//
+// Inputs: X int8, XS a scale for 32 of them.
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 #define SLOT 28160u    // uvec4 a matrix
-#define SIDE 98304u    // first word behind the blocks
-int dot16(uvec4 w, ivec4 x) {
-    return dotPacked4x8EXT(int(w.x), x.x) + dotPacked4x8EXT(int(w.y), x.y) + dotPacked4x8EXT(int(w.z), x.z) + dotPacked4x8EXT(int(w.w), x.w);
+#define ROWS 128u
+#define GATE_UP 55u    // uvec4 a row of 2048: 48 of codes; for blocks 0..3, then 4..7, the first, second and third words of their scales; 8 half floats
+#define DOWN 1760u     // uvec4 for 128 rows of 512: 6 a row of codes a block; the scales' first and second words; 2 words a row, the third ones; the half floats
+// (a saturating sum that never saturates: the GPU has one instruction for it, but not for a sum of its own)
+int dot16(ivec4 w, ivec4 x) {
+    return dotPacked4x8AccSatEXT(w.x, x.x, dotPacked4x8AccSatEXT(w.y, x.y, dotPacked4x8AccSatEXT(w.z, x.z, dotPacked4x8EXT(w.w, x.w))));
 }
-int scale(uvec3 s, uint g) {   // of weights 16 g .. 16 g + 15
-    uint low = (g < 4u ? s.x : g < 8u ? s.y : g < 12u ? s.x >> 4u : s.y >> 4u) >> (8u * (g & 3u));
-    uint high = s.z >> (8u * (g & 3u) + 2u * (g >> 2u));
-    return int((low & 15u) | ((high & 3u) << 4u)) - 32;
+int scale(uvec3 s, uint g) {   // of weights 16 g .. 16 g + 15 of a block
+    if (g < 15u) return bitfieldExtract(int(s[g / 5u]), int(6u * (g % 5u)), 6);
+    return ((int(s.z) >> 30) << 4) | int((s.y >> 30u) << 2u) | int(s.x >> 30u);
 }
-uvec4 codes(uvec4 low, uvec4 high, uint half_block, uint k) {
-    return ((low >> (2u * k)) & 0x03030303u) | (((high >> (4u * half_block + k)) & 0x01010101u) << 2u);
+ivec4 weights(uvec4 a, uvec4 b, uvec4 c, uint j) {   // 16 j .. 16 j + 15 of the 128, times 32
+    if (j < 6u) { uvec4 w = j < 2u ? a : j < 4u ? b : c; return ivec4(((j & 1u) != 0u ? w << 3u : w) & 0xe0e0e0e0u); }
+    if (j == 6u) return ivec4(((a << 6u) & 0xc0c0c0c0u) | ((b << 5u) & 0x20202020u));
+    return ivec4(((c << 6u) & 0xc0c0c0c0u) | ((b << 4u) & 0x20202020u));
 }
 float silu(float x) { return x / (1.0 + exp(-x)); }
-// To int8 with this scale, halves away from zero, as quant32.comp.
-int to_int8(float v, float d) { return d > 0.0 ? int(clamp(sign(v) * floor(abs(v) / d + 0.5), -127.0, 127.0)) : 0; }

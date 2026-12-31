@@ -2,60 +2,43 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "m_q3.glsl"
-// One token: h = silu(gate x) * (up x) of the routed experts, and h as int8 for the down matrix. A workgroup takes 32 rows
-// (one group of h) of one route, 4 lanes a row. The expert's place comes from the router, at one binding for all.
-#define ROWS 32u
-#define LANES 4u
+// One token: h = silu(gate x) * (up x) of the routed experts, and h as int8 for the down matrix. A workgroup takes 128 rows
+// of one route, a lane a row. The expert's place comes from the router, at one binding for all.
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) readonly buffer Rb { uint R[]; };
 layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };
 layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
-layout(set=0,binding=3,std430) readonly buffer XMb { int XM[]; };
-layout(set=0,binding=4,std430) readonly buffer Gb { uvec4 G[]; };
-layout(set=0,binding=5,std430) readonly buffer Ub { uvec4 U[]; };
-layout(set=0,binding=6,std430) writeonly buffer Qb { uint Q[]; };
-layout(set=0,binding=7,std430) writeonly buffer QSb { float QS[]; };
-layout(set=0,binding=8,std430) writeonly buffer QMb { int QM[]; };
-shared vec2 red[ROWS * LANES];
-shared float h[ROWS];
-shared int hq[ROWS];
-#define ADD_BLOCK(M, sum) { \
-    uint at = slot + (row * 8u + b) * 6u, word = side + row * 28u + (b >> 1u) * 7u, o = word & 3u; \
-    uvec4 high0 = M[at + 4u], high1 = M[at + 5u]; \
-    uvec4 s0 = M[word >> 2u], s1 = M[(word >> 2u) + 1u], s2 = o > 1u ? M[(word >> 2u) + 2u] : uvec4(0u); \
-    uint t[12] = uint[12](s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w, s2.x, s2.y, s2.z, s2.w); \
-    uint k0 = o + (b & 1u) * 3u; \
-    uvec3 s = uvec3(t[k0], t[k0 + 1u], t[k0 + 2u]); \
-    vec2 both = unpackHalf2x16(t[o + 6u]); \
-    float d = (b & 1u) == 0u ? both.x : both.y; \
-    [[unroll]] for (uint n = 0u; n < 2u; n++) { \
-        uvec4 low0 = M[at + 2u * n], low1 = M[at + 2u * n + 1u]; \
-        [[unroll]] for (uint k = 0u; k < 4u; k++) { \
-            uint g = n * 8u + 2u * k, x = b * 16u + g; \
-            sum += d * XS[x / 2u] * float(scale(s, g) * (dot16(codes(low0, high0, n, k), X[x]) - 4 * XM[x]) \
-                                        + scale(s, g + 1u) * (dot16(codes(low1, high1, n, k), X[x + 1u]) - 4 * XM[x + 1u])); \
+layout(set=0,binding=3,std430) readonly buffer Gb { uvec4 G[]; };
+layout(set=0,binding=4,std430) readonly buffer Ub { uvec4 U[]; };
+layout(set=0,binding=5,std430) writeonly buffer Qb { uint Q[]; };
+layout(set=0,binding=6,std430) writeonly buffer QSb { float QS[]; };
+#include "m_quant.glsl"
+#define ROW_TIMES_X(M, sum) \
+    LOOP for (uint f = 0u; f < 2u; f++) { \
+        uvec4 sx = M[at + (48u + 3u * f) * ROWS], sy = M[at + (49u + 3u * f) * ROWS], sz = M[at + (50u + 3u * f) * ROWS], ds = M[at + 54u * ROWS]; \
+        LOOP for (uint c = 0u; c < 4u; c++) { \
+            uint b = f * 4u + c; \
+            uvec3 s = uvec3(sx[c], sy[c], sz[c]); \
+            float block = 0.0; \
+            [[unroll]] for (uint n = 0u; n < 2u; n++) { \
+                uint w = at + (b * 6u + 3u * n) * ROWS; \
+                uvec4 w0 = M[w], w1 = M[w + ROWS], w2 = M[w + 2u * ROWS]; \
+                [[unroll]] for (uint j = 0u; j < 8u; j += 2u) { \
+                    uint g = n * 8u + j, x = b * 16u + g; \
+                    block += XS[x / 2u] * float(scale(s, g) * dot16(weights(w0, w1, w2, j), X[x]) + scale(s, g + 1u) * dot16(weights(w0, w1, w2, j + 1u), X[x + 1u])); \
+                } \
+            } \
+            sum += unpackHalf2x16(ds[b >> 1u])[b & 1u] * block; \
         } \
-    } }
-void main() {
-    uint lane = gl_LocalInvocationID.x, route = gl_WorkGroupID.y, l = lane % LANES, row = gl_WorkGroupID.x * ROWS + lane / LANES;
-    uint slot = R[route] * SLOT, side = slot * 4u + SIDE;
-    float gate = 0.0, up = 0.0;
-    for (uint b = l; b < 8u; b += LANES) { ADD_BLOCK(G, gate) ADD_BLOCK(U, up) }
-    red[lane] = vec2(gate, up);
-    barrier();
-    for (uint s = LANES / 2u; s > 0u; s >>= 1u) { if (l < s) red[lane] += red[lane + s]; barrier(); }
-    if (lane < ROWS) { vec2 v = red[lane * LANES]; h[lane] = v.y * silu(v.x); }
-    barrier();
-    uint group = route * 16u + gl_WorkGroupID.x;
-    if (lane < 8u) {
-        float peak = 0.0;
-        for (uint i = 0u; i < 32u; i++) peak = max(peak, abs(h[i]));
-        float d = peak / 127.0;
-        uint word = 0u;
-        [[unroll]] for (uint k = 0u; k < 4u; k++) { int q = to_int8(h[lane * 4u + k], d); hq[lane * 4u + k] = q; word |= (uint(q) & 255u) << (8u * k); }
-        Q[group * 8u + lane] = word;
-        if (lane == 0u) QS[group] = d;
     }
-    barrier();
-    if (lane < 2u) { int m = 0; for (uint i = 0u; i < 16u; i++) m += hq[lane * 16u + i]; QM[group * 2u + lane] = m; }
+#ifndef LOOP
+#define LOOP
+#endif
+void main() {
+    uint lane = gl_LocalInvocationID.x, route = gl_WorkGroupID.y, at = R[route] * SLOT + gl_WorkGroupID.x * GATE_UP * ROWS + lane;
+    float gate = 0.0, up = 0.0;
+    ROW_TIMES_X(G, gate)
+    ROW_TIMES_X(U, up)
+    h[lane] = up / 32.0 * silu(gate / 32.0);
+    quantise(lane, route * 16u + gl_WorkGroupID.x * 4u);
 }

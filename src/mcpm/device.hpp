@@ -20,7 +20,13 @@ public:
         size_t size=0;
         template<class T> std::span<T> as() const {return {reinterpret_cast<T*>(data),size/sizeof(T)};}
     };
-    struct Kernel {VkDescriptorSetLayout set{}; VkPipelineLayout layout{}; VkPipeline pipe{}; uint32_t bindings=0,push=0;};
+    struct Kernel {
+        VkDescriptorSetLayout set{};
+        VkPipelineLayout layout{};
+        VkPipeline pipe{};
+        uint32_t bindings=0,push=0,uniforms=0;
+        VkDescriptorType type(uint32_t i) const {return uniforms>>i&1?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;}
+    };
     struct Piece {VkDeviceMemory memory{}; uint8_t* data=nullptr;};
 private:
     void* library=nullptr;
@@ -103,6 +109,7 @@ private:
         info.flags=flags;
         info.size=bytes;
         info.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|usage;
+        if(bytes<=65536) info.usage|=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
         VkBuffer b{};
         check(CreateBuffer(device,&info,nullptr,&b),"buffer");
         return b;
@@ -257,12 +264,14 @@ public:
         wait();
     }
 
-    template<size_t N> Kernel kernel(const uint32_t (&code)[N],uint32_t bindings,uint32_t push) {
+    // uniforms: a bit for each binding that is a uniform buffer in the shader
+    Kernel kernel(std::span<const uint32_t> code,uint32_t bindings,uint32_t push,uint32_t uniforms=0) {
         Kernel k;
         k.bindings=bindings;
         k.push=push;
+        k.uniforms=uniforms;
         std::vector<VkDescriptorSetLayoutBinding> b;
-        for(uint32_t i=0;i<bindings;i++) b.push_back({i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
+        for(uint32_t i=0;i<bindings;i++) b.push_back({i,k.type(i),1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         VkDescriptorSetLayoutCreateInfo s{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         s.bindingCount=bindings;
         s.pBindings=b.data();
@@ -275,8 +284,8 @@ public:
         l.pPushConstantRanges=&range;
         check(CreatePipelineLayout(device,&l,nullptr,&k.layout),"kernel layout");
         VkShaderModuleCreateInfo m{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        m.codeSize=sizeof code;
-        m.pCode=code;
+        m.codeSize=code.size_bytes();
+        m.pCode=code.data();
         VkShaderModule module{};
         check(CreateShaderModule(device,&m,nullptr,&module),"shader");
         VkComputePipelineCreateInfo p{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -296,11 +305,11 @@ public:
         info.pSetLayouts=&k.set;
         if(!pools.empty()) info.descriptorPool=pools.back();
         if(pools.empty() || AllocateDescriptorSets(device,&info,&s)!=VK_SUCCESS) {
-            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1024};
+            const VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1024},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,256}};
             VkDescriptorPoolCreateInfo p{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             p.maxSets=128;
-            p.poolSizeCount=1;
-            p.pPoolSizes=&size;
+            p.poolSizeCount=2;
+            p.pPoolSizes=sizes;
             check(CreateDescriptorPool(device,&p,nullptr,&pools.emplace_back()),"descriptor pool");
             info.descriptorPool=pools.back();
             check(AllocateDescriptorSets(device,&info,&s),"descriptor set");
@@ -313,7 +322,7 @@ public:
             x.dstSet=s;
             x.dstBinding=i;
             x.descriptorCount=1;
-            x.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            x.descriptorType=k.type(i);
             x.pBufferInfo=&b[i];
             w.push_back(x);
         }
@@ -340,15 +349,19 @@ public:
     void barrier(VkCommandBuffer c) {
         VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         m.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
-        m.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+        m.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_UNIFORM_READ_BIT;
         CmdPipelineBarrier(c,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&m,0,nullptr,0,nullptr);
     }
     void barrier_sizes(VkCommandBuffer c) {
         VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         m.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
-        m.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        m.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_UNIFORM_READ_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
         CmdPipelineBarrier(c,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                            0,1,&m,0,nullptr,0,nullptr);
+    }
+    // Dispatches before it have read their sizes when a kernel after it writes them. It does not wait for their work.
+    void before_sizes_change(VkCommandBuffer c) {
+        CmdPipelineBarrier(c,VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr);
     }
     void use(VkCommandBuffer c,const Kernel& k,VkDescriptorSet s) {
         CmdBindPipeline(c,VK_PIPELINE_BIND_POINT_COMPUTE,k.pipe);
@@ -358,7 +371,7 @@ public:
         require(sizeof value==k.push,"gpu: wrong push constants");
         CmdPushConstants(c,k.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof value,&value);
     }
-    void dispatch(VkCommandBuffer c,uint32_t x,uint32_t y=1) {CmdDispatch(c,x,y,1);}
+    void dispatch(VkCommandBuffer c,uint32_t x,uint32_t y=1,uint32_t z=1) {CmdDispatch(c,x,y,z);}
     void dispatch(VkCommandBuffer c,const Buffer& sizes,size_t entry) {CmdDispatchIndirect(c,sizes.handle,entry*sizeof(VkDispatchIndirectCommand));}
     void stamp(VkCommandBuffer c,uint32_t i) {
         if(!i) CmdResetQueryPool(c,stamps,0,most_stamps);

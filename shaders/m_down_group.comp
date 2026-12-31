@@ -2,47 +2,54 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "m_q3.glsl"
-// Many tokens: down h of one expert for 4 of its routes a workgroup, a lane a row. The result of a route goes to its place.
-#define T 4u
+// Many tokens: down h of one expert for NC of its routes and NR times 128 rows a workgroup. The result of a route goes to
+// its place.
+#ifndef NC
+#define NC 4u
+#endif
+#ifndef NR
+#define NR 2u
+#endif
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) readonly buffer Lb { uint ROUTES[]; };
 layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };
 layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
-layout(set=0,binding=3,std430) readonly buffer XMb { int XM[]; };
-layout(set=0,binding=4,std430) readonly buffer Db { uvec4 D[]; };
-layout(set=0,binding=5,std430) writeonly buffer Yb { float PART[]; };
+layout(set=0,binding=3,std430) readonly buffer Db { uvec4 D[]; };
+layout(set=0,binding=3,std430) readonly buffer D2b { uvec2 D2[]; };
+layout(set=0,binding=3,std430) readonly buffer D1b { uint D1[]; };
+layout(set=0,binding=4,std430) writeonly buffer Yb { float PART[]; };
 layout(push_constant) uniform P { uint place; uint first; uint count; } p;
+#define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
+#define EVERY(r) [[unroll]] for (uint r = 0u; r < NR; r++)
 void main() {
-    uint row = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x, route[T];
-    float y[T];
-    [[unroll]] for (uint t = 0u; t < T; t++) { route[t] = ROUTES[p.first + min(gl_WorkGroupID.y * T + t, p.count - 1u)]; y[t] = 0.0; }
-    uint slot = p.place * SLOT, word = slot * 4u + SIDE + row * 7u, o = word & 3u;
-    uvec4 s0 = D[word >> 2u], s1 = D[(word >> 2u) + 1u];
-    uint w[7];
-    if (o == 0u) w = uint[7](s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z);
-    else if (o == 1u) w = uint[7](s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w);
-    else {
-        uvec4 s2 = D[(word >> 2u) + 2u];
-        if (o == 2u) w = uint[7](s0.z, s0.w, s1.x, s1.y, s1.z, s1.w, s2.x);
-        else w = uint[7](s0.w, s1.x, s1.y, s1.z, s1.w, s2.x, s2.y);
+    uint lane = gl_LocalInvocationID.x, at[NR], route[NC];
+    float y[NR][NC];
+    uvec4 sxy[NR];
+    uvec2 sz[NR];
+    vec2 d[NR];
+    EACH(t) { route[t] = ROUTES[p.first + min(gl_WorkGroupID.y * NC + t, p.count - 1u)]; EVERY(r) y[r][t] = 0.0; }
+    EVERY(r) {
+        uint group = p.place * SLOT + (gl_WorkGroupID.x * NR + r) * DOWN, side = group + 13u * ROWS;
+        at[r] = group + lane;
+        sxy[r] = D[at[r] + 12u * ROWS];
+        sz[r] = D2[side * 2u + lane];
+        d[r] = unpackHalf2x16(D1[side * 4u + 2u * ROWS + lane]);
     }
-    vec2 d = unpackHalf2x16(w[6]);
-    [[unroll]] for (uint b = 0u; b < 2u; b++) {
-        uint at = slot + (row * 2u + b) * 6u;
-        uvec3 s = b == 0u ? uvec3(w[0], w[1], w[2]) : uvec3(w[3], w[4], w[5]);
-        uvec4 high0 = D[at + 4u], high1 = D[at + 5u];
-        [[unroll]] for (uint n = 0u; n < 2u; n++) {
-            uvec4 low0 = D[at + 2u * n], low1 = D[at + 2u * n + 1u];
-            [[unroll]] for (uint k = 0u; k < 4u; k++) {
-                uint g = n * 8u + 2u * k;
-                uvec4 c0 = codes(low0, high0, n, k), c1 = codes(low1, high1, n, k);
-                float f0 = d[b] * float(scale(s, g)), f1 = d[b] * float(scale(s, g + 1u));
-                [[unroll]] for (uint t = 0u; t < T; t++) {
-                    uint x = route[t] * 32u + b * 16u + g;
-                    y[t] += XS[x / 2u] * (f0 * float(dot16(c0, X[x]) - 4 * XM[x]) + f1 * float(dot16(c1, X[x + 1u]) - 4 * XM[x + 1u]));
+    [[unroll]] for (uint b = 0u; b < 2u; b++) [[unroll]] for (uint n = 0u; n < 2u; n++) {
+        uvec4 w0[NR], w1[NR], w2[NR];
+        EVERY(r) { uint w = at[r] + (b * 6u + 3u * n) * ROWS; w0[r] = D[w]; w1[r] = D[w + ROWS]; w2[r] = D[w + 2u * ROWS]; }
+        [[unroll]] for (uint j = 0u; j < 8u; j += 2u) {
+            uint g = n * 8u + j;
+            EACH(t) {
+                uint i = route[t] * 32u + b * 16u + g;
+                ivec4 x0 = X[i], x1 = X[i + 1u];
+                float by = XS[i / 2u];
+                EVERY(r) {
+                    uvec3 s = uvec3(sxy[r][b], sxy[r][2u + b], sz[r][b]);
+                    y[r][t] += d[r][b] * by * float(scale(s, g) * dot16(weights(w0[r], w1[r], w2[r], j), x0) + scale(s, g + 1u) * dot16(weights(w0[r], w1[r], w2[r], j + 1u), x1));
                 }
             }
         }
     }
-    [[unroll]] for (uint t = 0u; t < T; t++) PART[route[t] * 2048u + row] = y[t];
+    EACH(t) EVERY(r) PART[route[t] * 2048u + (gl_WorkGroupID.x * NR + r) * ROWS + lane] = y[r][t] / 32.0;
 }

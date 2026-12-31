@@ -2,8 +2,9 @@
 // MiniCPM5's experts on the GPU, against exact arithmetic on the CPU and against themselves with less memory.
 //   gpu_mcpm FILE check          a made-up file (tests/mcpm.py) or a real one; needs memory for every expert
 //   gpu_mcpm FILE time           GPU times of a token's experts
-//   gpu_mcpm FILE loss MIB...    < token ids, a text a line: mean loss with the experts on the GPU, in so much memory
-#include "../src/mcpm/experts.hpp"
+//   gpu_mcpm FILE loss MIB...    < token ids, a text a line: mean loss, in so much memory for experts
+//   gpu_mcpm FILE layers         < token ids: every half layer against the CPU, from the same states
+#include "../src/mcpm/layers.hpp"
 #include <random>
 #include <sstream>
 using namespace buddy;
@@ -40,6 +41,35 @@ struct ExpertsProbe {
         }
     }
     static void group(Experts& e,size_t l,size_t n) {e.group(l,n);}
+};
+struct LayersProbe {
+    static std::span<float> states(Layers& L) {return L.experts.state.as<float>();}
+    // attention, or the rest of the layer, for the tokens in `states` behind L.length
+    static void half(Layers& L,size_t l,bool rest,uint32_t tokens) {
+        auto& e=L.experts;
+        const bool routed=l>=L.size.first_expert_layer;
+        L.prepare(tokens);
+        if(tokens==1) {
+            e.counts[Layers::Step::split_step]={2,uint32_t(L.length/128+1),1};
+            auto& a=L.layers[l];
+            std::vector<VkCommandBuffer> all;
+            if(rest) {all={a.choose}; if(routed) all.push_back(a.apply);} else all={a.attention};
+            e.run(all,l,l+(rest && routed),0,2);
+            return;
+        }
+        L.gpu.restart(e.scratch);
+        if(!rest) L.attention(e.scratch,l,tokens);
+        else {
+            L.choose(e.scratch,l,tokens);
+            if(routed) {e.finish(); e.apply_many(l,tokens,true);}
+        }
+        e.finish();
+    }
+    static void output(Layers& L) {
+        L.experts.restore();
+        L.gpu.submit({&L.finish,1});
+        L.gpu.wait();
+    }
 };
 }
 static double seconds() {return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -81,6 +111,39 @@ static Vec exact(const Weights& w,size_t layer,const Vec& input,std::vector<uint
     }
     return y;
 }
+// A row of the file's three-bit weights from its slot: codes, scales and half floats as the file has them.
+static void row_back(const uint8_t* slot,size_t across,size_t row,uint8_t* to) {
+    const auto at=[&](size_t step) {return slot+row/128*128*across*110+step*2048+row%128*16;};
+    const auto word=[](const uint8_t* p) {uint32_t v; std::memcpy(&v,p,4); return v;};
+    for(size_t b=0;b<across;b++,to+=110) {
+        std::memset(to,0,110);
+        for(size_t half=0;half<2;half++) for(size_t i=0;i<16;i++) {
+            const uint8_t x=at(b*6+3*half)[i],y=at(b*6+3*half+1)[i],z=at(b*6+3*half+2)[i];
+            const int v[]={x>>5,x>>2&7,y>>5,y>>2&7,z>>5,z>>2&7,(x&3)<<1|(y&1),(z&3)<<1|(y>>1&1)};
+            for(size_t j=0;j<8;j++) {
+                const size_t n=16*j+i;
+                const int c=v[j]^4;
+                to[32+32*half+n%32]|=uint8_t((c&3)<<(2*(n/32)));
+                to[n%32]|=uint8_t((c>>2)<<(4*half+n/32));
+            }
+        }
+        const uint8_t* side=slot+(row/128*128*across*110)+across*6*2048;
+        const size_t lane=row%128;
+        uint32_t s[3];
+        if(across==2) {
+            s[0]=word(side+16*lane+4*b); s[1]=word(side+16*lane+8+4*b); s[2]=word(side+2048+8*lane+4*b);
+            std::memcpy(to+108,side+3072+4*lane+2*b,2);
+        } else {
+            for(size_t k=0;k<3;k++) s[k]=word(side+(b/4*3+k)*2048+16*lane+4*(b%4));
+            std::memcpy(to+108,side+6*2048+16*lane+2*b,2);
+        }
+        for(size_t g=0;g<16;g++) {
+            const uint32_t v=(g<15?s[g/5]>>(6*(g%5))&63:s[0]>>30|(s[1]>>30)<<2|(s[2]>>30)<<4)^32;
+            to[96+g%8]|=uint8_t((v&15)<<(g<8?0:4));
+            to[104+g%4]|=uint8_t((v>>4)<<(2*(g/4)));
+        }
+    }
+}
 static void bytes(const Weights& w,Arena& arena,std::mt19937& rng) {
     auto& s=w.sizes;
     for(int n=0;n<50;n++) {
@@ -89,19 +152,15 @@ static void bytes(const Weights& w,Arena& arena,std::mt19937& rng) {
         arena.need(layer,{&id,1});
         for(auto part:{Part::gate,Part::up,Part::down}) {
             const auto file=w.expert(layer,id,part).data;
-            const uint8_t* slot=arena.bytes_of(layer,id,part);
-            for(size_t b=0;b<Slot::blocks;b++) {
-                uint8_t back[110];
-                const uint8_t* side=slot+Slot::codes+b/2*28;
-                std::memcpy(back,slot+96*b+64,32);
-                std::memcpy(back+32,slot+96*b,64);
-                std::memcpy(back+96,side+12*(b%2),12);
-                std::memcpy(back+108,side+24+2*(b%2),2);
-                require(!std::memcmp(back,file.data()+110*b,110),"an expert's bytes are not the file's");
+            const size_t across=part==Part::down?2:8;
+            uint8_t back[880];
+            for(size_t r=0;r<Slot::blocks/across;r++) {
+                row_back(arena.bytes_of(layer,id,part),across,r,back);
+                require(!std::memcmp(back,file.data()+110*across*r,110*across),"an expert's numbers are not the file's");
             }
         }
     }
-    printf("50 experts have the file's bytes\n");
+    printf("50 experts have the file's numbers\n");
 }
 static void check(const Weights& w) {
     auto& s=w.sizes;
@@ -248,62 +307,125 @@ static void time(const Weights& w) {
     std::ranges::sort(group);
     printf("512 tokens together, one layer: %.1f ms, %.2f ms a token for all\n",group[6],group[6]*double(s.layers-s.first_expert_layer)/512);
 }
-static void loss(const Weights& w,std::span<char*> budgets) {
-    Device gpu;
-    std::vector<std::vector<uint32_t>> texts;
+static std::vector<std::vector<uint32_t>> texts() {
+    std::vector<std::vector<uint32_t>> all;
     for(std::string line;std::getline(std::cin,line);) {
         std::istringstream in(line);
-        auto& ids=texts.emplace_back();
+        auto& ids=all.emplace_back();
         for(uint32_t i;in>>i;) ids.push_back(i);
     }
-    Arena arena(gpu,w,std::strtoull(budgets[0],nullptr,10)<<20,8);
+    return all;
+}
+static size_t memory(const char* mib) {return size_t(std::strtoull(mib,nullptr,10))<<20;}
+// Every half layer alone, from the states the CPU's pass has before it, all tokens together and some one by one.
+static void layers(const Weights& w) {
+    auto& s=w.sizes;
+    Device gpu;
+    Arena arena(gpu,w,SIZE_MAX,8,16);
     Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,4096);
+    for(auto& ids:texts()) {
+        mcpm::Reference r(w);
+        r.round=[](const Tensor&,Output x) {round_inputs(x);};
+        r.store=[](Output x) {                    // half floats, rounded towards zero as this GPU packs them
+            for(auto& v:x) {
+                auto h=__fp16(v);
+                if(std::abs(float(h))>std::abs(v)) {uint16_t b; std::memcpy(&b,&h,2); --b; std::memcpy(&h,&b,2);}
+                v=float(h);
+            }
+        };
+        Batch before;
+        for(auto id:ids) before.push_back(row(w.at("token_embd.weight"),id));
+        std::vector<double> error[2][2];
+        const size_t n=ids.size();
+        require(n>1 && n<=Layers::together,"2 to 512 tokens");
+        r.on_state=[&](size_t l,bool rest,Batch& x) {
+            auto states=LayersProbe::states(L);
+            auto put=[&](size_t t,size_t to) {std::ranges::copy(before[t],states.begin()+long(to*s.width));};
+            auto compare=[&](size_t t,size_t at,bool one) {
+                // (of what the half layer adds: the state itself is much larger)
+                Vec gives(s.width),want(s.width);
+                for(size_t i=0;i<s.width;i++) {gives[i]=states[at*s.width+i]-before[t][i]; want[i]=x[t][i]-before[t][i];}
+                error[rest][one].push_back(difference(gives,want)); if(getenv("DBG") && l<3 && (t<12 || t%16==0)) printf("l%zu rest%d one%d t%zu %.2g\n",l,rest,one,t,error[rest][one].back());
+            };
+            L.length=0;
+            for(size_t t=0;t<n;t++) put(t,t);
+            LayersProbe::half(L,l,rest,uint32_t(n));
+            for(size_t t=0;t<n;t++) compare(t,t,false);
+            for(size_t t=0;t<n;t+=std::max<size_t>(1,n/8)) {
+                L.length=t;
+                put(t,0);
+                LayersProbe::half(L,l,rest,1);
+                compare(t,0,true);
+            }
+            before=x;
+        };
+        r.forward(ids);
+        for(int rest:{0,1}) for(int one:{0,1}) {
+            auto& e=error[rest][one];
+            std::ranges::sort(e);
+            printf("%zu tokens, %s, %s: %zu states, median error %.2g, 99%% below %.2g, worst %.2g\n",n,rest?"feed-forward":"attention   ",one?"one by one":"together  ",
+                   e.size(),e[e.size()/2],e[e.size()*99/100],e.back());
+            require(e[e.size()/2]<2e-3 && e[e.size()*9/10]<2e-2,"a half layer on the GPU is wrong");
+        }
+    }
+}
+static void loss(const Weights& w,std::span<char*> budgets) {
+    const auto all=texts();
+    Device gpu;
+    Arena arena(gpu,w,memory(budgets[0]),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
     for(auto budget:budgets) {
-        arena.resize(std::strtoull(budget,nullptr,10)<<20);
-        for(auto& ids:texts) for(bool one:{false,true}) {
-            if(one && &ids!=&texts[0]) continue;
-            mcpm::Reference r(w);
-            r.round=[](const Tensor&,Output x) {round_inputs(x);};
-            r.routed=[&](size_t l,const Batch& h) {return experts(l,h);};
+        arena.resize(memory(budget));
+        arena.fill();
+        for(auto& ids:all) for(bool one:{false,true}) {
             const auto misses=arena.misses,halts=experts.halts;
             const double begin=seconds(),read=arena.seconds;
-            double low=1e9;
-            // one by one, which is slow: the first 200 tokens of the first text
-            const size_t n=one?std::min<size_t>(200,ids.size()):ids.size();
-            Batch x;
-            if(one) for(size_t t=0;t<n;t++) {x.push_back(r.forward({&ids[t],1})[0]); low=std::min(low,available());}
-            else x=r.forward(ids);
-            low=std::min(low,available());
-            const double spent=seconds()-begin;
-            double sum=0,early=0;
-            for(size_t i=0;i+1<n;i+=32) {
-                const size_t e=std::min(n-1,i+32);
-                const auto z=r.scores(Batch(x.begin()+long(i),x.begin()+long(e)));
-                for(size_t t=i;t<e;t++) {
-                    auto& q=z[t-i];
+            const size_t n=ids.size();
+            double low=1e9,sum=0,working=0;
+            L.cut(0);
+            for(size_t at=0;at<n;) {
+                const auto part=std::span(ids).subspan(at,one?1:std::min(Layers::together,n-at));
+                const double t0=seconds();
+                L.read(part,one);
+                working+=seconds()-t0;
+                low=std::min(low,available());
+                Vec states;
+                if(!one) {
+                    const auto x=LayersProbe::states(L).first(part.size()*2048);
+                    states.assign(x.begin(),x.end());
+                }
+                for(size_t t=0;t<part.size();t++) {
+                    if(at+t+1==n) break;
+                    if(!one) {
+                        std::copy_n(states.begin()+long(t*2048),2048,LayersProbe::states(L).begin());
+                        LayersProbe::output(L);
+                    }
+                    const auto q=L.scores.as<float>();
                     const double top=*std::ranges::max_element(q);
                     double total=0;
                     for(auto a:q) total+=std::exp(a-top);
-                    const double l=std::log(total)+top-q[ids[t+1]];
-                    sum+=l;
-                    if(t<199) early+=l;
+                    sum+=std::log(total)+top-q[ids[at+t+1]];
                 }
+                at+=part.size();
             }
-            printf("%zu places a layer, %zu MB, %zu tokens %s: loss %.4f (first 200: %.4f), %.1f s, %.1f halts and %.1f experts read a token (%.2f s), least free memory %.0f MB\n",
-                   arena.room(w.sizes.first_expert_layer),arena.bytes()/1000000,n,one?"one by one":"together",sum/double(n-1),early/double(std::min<size_t>(199,n-1)),spent,
-                   double(experts.halts-halts)/double(n),double(arena.misses-misses)/double(n),arena.seconds-read,low);
+            printf("%zu places a layer, %zu MB, %zu tokens %s: loss %.4f, %.1f tokens/s, %.1f halts and %.1f experts read a token (%.2f s of %.2f), least free memory %.0f MB\n",
+                   arena.room(w.sizes.first_expert_layer),arena.bytes()/1000000,n,one?"one by one":"together  ",sum/double(n-1),double(n)/working,
+                   double(experts.halts-halts)/double(n),double(arena.misses-misses)/double(n),arena.seconds-read,seconds()-begin,low);
             fflush(stdout);
         }
     }
 }
 int main(int argc,char** argv) try {
     setvbuf(stdout,nullptr,_IOLBF,0);
-    require(argc>=3,"usage: gpu_mcpm FILE check|time|loss MIB...");
+    require(argc>=3,"usage: gpu_mcpm FILE check|time|layers|loss MIB...");
     const Model m(std::vector<const char*>{argv[1]});
     const Weights w(m);
     const View what=argv[2];
     if(what=="check") check(w);
     else if(what=="time") time(w);
+    else if(what=="layers") layers(w);
     else if(what=="loss" && argc>3) loss(w,{argv+3,size_t(argc-3)});
     else throw std::runtime_error("unknown test");
 } catch(const std::exception& e) {

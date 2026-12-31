@@ -5,19 +5,59 @@
 #include "../cache.hpp"
 
 namespace buddy::mcpm {
-// An expert's matrix as the kernels read it: the codes and scales of the file's three-bit rows, untouched, in places that
-// start on whole words. First every block of 256 weights with its low bits (64 bytes) and high bits (32), then for
-// every two blocks their scales (12 bytes each) and the two half floats that go with them.
+// An expert's matrix as the kernels read it (shaders/m_q3.glsl): the numbers of the file's three-bit rows, not one changed,
+// but in other places. The upper bit of a weight and of a scale is turned over, which makes them signed.
 struct Slot {
-    static constexpr size_t weights=size_t(2048)*512,blocks=weights/256,codes=96*blocks,bytes=codes+blocks/2*28;
-    static_assert(bytes==110*blocks);
-    static void fill(const uint8_t* from,uint8_t* to) {
-        uint8_t* side=to+codes;
-        for(size_t b=0;b<blocks;b+=2,side+=28) for(size_t half=0;half<2;half++,from+=110,to+=96) {
-            std::memcpy(to,from+32,64);
-            std::memcpy(to+64,from,32);
-            std::memcpy(side+12*half,from+96,12);
-            std::memcpy(side+24+2*half,from+108,2);
+    static constexpr size_t weights=size_t(2048)*512,blocks=weights/256,bytes=110*blocks,side=128;
+private:
+    typedef uint8_t Bytes16 __attribute__((vector_size(16)));
+    static Bytes16 load16(const uint8_t* p) {Bytes16 v; std::memcpy(&v,p,16); return v;}
+    static void store16(uint8_t* p,Bytes16 v) {std::memcpy(p,&v,16);}
+    // 128 weights, 48 bytes, from their 32 low and 32 high bytes; half: which bits of the high ones.
+    static void codes(const uint8_t* low,const uint8_t* high,bool half,uint8_t* to,size_t step) {
+        Bytes16 v[8];                        // 16 weights each
+        for(size_t i=0;i<2;i++) {
+            const Bytes16 l=load16(low+16*i),h=~load16(high+16*i)>>(half?4:0);
+            v[i]=(l&3)|((h&1)<<2);
+            v[2+i]=(l>>2&3)|((h>>1&1)<<2);
+            v[4+i]=(l>>4&3)|((h>>2&1)<<2);
+            v[6+i]=(l>>6)|((h>>3&1)<<2);
+        }
+        store16(to,v[0]<<5|v[1]<<2|v[6]>>1);
+        store16(to+step,v[2]<<5|v[3]<<2|(v[6]&1)|(v[7]&1)<<1);
+        store16(to+2*step,v[4]<<5|v[5]<<2|v[7]>>1);
+    }
+    static std::array<uint32_t,3> scales(const uint8_t* s) {
+        std::array<uint32_t,3> out{};
+        for(size_t g=0;g<16;g++) {
+            const uint32_t low=g<8?s[g]&15u:s[g-8]>>4,v=(low|(s[8+g%4]>>(2*(g/4))&3u)<<4)^32u;
+            if(g<15) out[g/5]|=v<<(6*(g%5));
+            else for(size_t k=0;k<3;k++) out[k]|=(v>>(2*k)&3u)<<30;
+        }
+        return out;
+    }
+    template<class T> static void put(uint8_t* at,T v) {std::memcpy(at,&v,sizeof v);}
+public:
+    static void fill(const uint8_t* from,uint8_t* to,bool down) {
+        constexpr size_t step=16*side;
+        const size_t across=down?2:8,rows=blocks/across;
+        for(size_t r=0;r<rows;r++) {
+            uint8_t* group=to+r/side*side*across*110;
+            const size_t lane=r%side;
+            for(size_t b=0;b<across;b++,from+=110) {
+                for(size_t half=0;half<2;half++) codes(from+32+32*half,from,half,group+(b*6+3*half)*step+16*lane,step);
+                const auto s=scales(from+96);
+                uint8_t* behind=group+across*6*step;
+                if(down) {
+                    put(behind+16*lane+4*b,s[0]);
+                    put(behind+16*lane+8+4*b,s[1]);
+                    put(behind+step+8*lane+4*b,s[2]);
+                    std::memcpy(behind+step+8*side+4*lane+2*b,from+108,2);
+                } else {
+                    for(size_t k=0;k<3;k++) put(behind+(b/4*3+k)*step+16*lane+4*(b%4),s[k]);
+                    std::memcpy(behind+6*step+16*lane+2*b,from+108,2);
+                }
+            }
         }
     }
 };
@@ -38,7 +78,7 @@ private:
         std::vector<uint64_t> used;          // by expert: when it was last needed
         size_t room=0;                       // places with memory
     };
-    struct Job {const uint8_t* mapped; const Mapping* file; size_t offset; uint8_t* to;};
+    struct Job {const uint8_t* mapped; const Mapping* file; size_t offset; uint8_t* to; bool down;};
     Device& gpu;
     const Weights& weights;
     const size_t first,experts;
@@ -64,7 +104,7 @@ private:
             do got=pread(j.file->fd,bounce+at,end-at,off_t(j.offset-before+at)); while(got<0 && errno==EINTR);
             require(got>0,"cannot read an expert");
         }
-        Slot::fill(bounce+before,j.to);
+        Slot::fill(bounce+before,j.to,j.down);
     }
     void reader() {
         struct alignas(4096) Page {uint8_t bytes[4096];};
@@ -131,7 +171,7 @@ private:
         std::lock_guard guard(lock);
         for(auto p:{Part::gate,Part::up,Part::down}) {
             const auto t=weights.expert(layer,expert,p);
-            jobs.push_back({t.data.data(),t.file,size_t(t.data.data()-t.file->bytes.data()),memory(l,place,p)});
+            jobs.push_back({t.data.data(),t.file,size_t(t.data.data()-t.file->bytes.data()),memory(l,place,p),p==Part::down});
             ++open;
         }
     }

@@ -70,6 +70,11 @@ own() {   # name, shader, options
     glslangValidator -V --target-env vulkan1.3 -Ishaders "$@" --vn "spv_m_$name" "shaders/$shader.comp" -o "src/mcpm/spv_m_$name.inc" >/dev/null
     sed -i '1i// SPDX-License-Identifier: Apache-2.0' "src/mcpm/spv_m_$name.inc"
 }
-for s in norm router gate_up down gate_up_group down_group sum_group; do own $s m_$s; done
+for s in norm router gate_up down gate_up_group down_group sum_group silu prep split merge; do own $s m_$s; done
 own score f32_matvec
 own score_many f32_matvec -DNC=8 -DPROMPT
+# dense matrices of four and six bits: one token, or as many tokens and rows a workgroup as were fastest
+own dense4 m_dense -DBITS=4
+own dense6 m_dense -DBITS=6
+own dense4_many m_dense -DBITS=4 -DNC=8u -DNR=2u
+own dense6_many m_dense -DBITS=6 -DNC=4u -DNR=2u

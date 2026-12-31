@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// y = (y +) W x for matrices of four or six-bit weights (BITS), int8 inputs and NC tokens a workgroup. 128 rows lie side
+// by side, a lane each: the n-th 16 bytes of all of them, then the next (src/mcpm/dense.hpp). So every load of a
+// workgroup is one stretch of memory, and all lanes use the same inputs at the same time.
+//
+// Four bits, 9 uvec4 a block of 256 weights as in the file: two half floats and 12 bytes of scales and minimums, then the
+// codes, 32 weights in the low or high halves of 32 bytes. value = scale * code - minimum.
+// Six bits, 13 uvec4 a block: 16 weights each in the upper bits of the bytes of a, b and c, 16 more in what is left of the
+// three; signed, a byte is 4 * weight; then 16 int8 scales. Behind every 8 blocks a uvec4 of half floats.
+#ifndef BITS
+#define BITS 4
+#endif
+#ifndef NC
+#define NC 1u
+#endif
+#ifndef NR
+#define NR 1u
+#endif
+#define ROWS 128u
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { uvec4 W[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };   // [token][blocks][16]
+layout(set=0,binding=2,std430) readonly buffer XSb { vec4 XS[]; };  // [token][blocks][8]: a scale for 32 inputs
+layout(set=0,binding=3,std430) readonly buffer XLb { ivec4 XL[]; }; // and their sums (four bits)
+layout(set=0,binding=4,std430) buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint add; uint first; uint stride; uint tokens; } p;   // first, stride: y of token t starts at first + t * stride
+// (a saturating sum that never saturates: the GPU has one instruction for it, but not for a sum of its own)
+int dots(ivec4 a, ivec4 b, int sum) {
+    return dotPacked4x8AccSatEXT(a.x, b.x, dotPacked4x8AccSatEXT(a.y, b.y, dotPacked4x8AccSatEXT(a.z, b.z, dotPacked4x8AccSatEXT(a.w, b.w, sum))));
+}
+#define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
+#define EVERY(r) [[unroll]] for (uint r = 0u; r < NR; r++)
+void main() {
+    uint lane = gl_LocalInvocationID.x, token = gl_WorkGroupID.y * NC, x[NC];
+    float sum[NR][NC];
+    // (places past the last token repeat it and are not written: with `add` it would count twice)
+    EACH(t) { x[t] = min(token + t, p.tokens - 1u) * p.blocks; EVERY(r) sum[r][t] = 0.0; }
+    uint base[NR];
+#if BITS == 4
+    EVERY(r) base[r] = (gl_WorkGroupID.x * NR + r) * p.blocks * 9u * ROWS + lane;
+    for (uint b = 0u; b < p.blocks; b++) {
+        uvec4 head[NR];
+        vec2 dm[NR];
+        EVERY(r) { head[r] = W[base[r] + b * 9u * ROWS]; dm[r] = unpackHalf2x16(head[r].x); }
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uvec4 a[NR], c[NR];
+            EVERY(r) { a[r] = W[base[r] + (b * 9u + 1u + 2u * j) * ROWS]; c[r] = W[base[r] + (b * 9u + 2u + 2u * j) * ROWS]; }
+            [[unroll]] for (uint n = 0u; n < 2u; n++) {
+                uint g = 2u * j + n, shift = 8u * (g & 3u);
+                vec2 by[NR];
+                EVERY(r) {
+                    uint u = head[r].y >> shift, v = head[r].z >> shift, w = head[r].w >> shift;
+                    by[r] = dm[r] * vec2(g < 4u ? u & 63u : (w & 15u) | ((u >> 2u) & 48u), g < 4u ? v & 63u : ((w >> 4u) & 15u) | ((v >> 2u) & 48u));
+                }
+                EACH(t) {
+                    uint i = (x[t] + b) * 2u + g / 4u;
+                    ivec4 x0 = X[(x[t] + b) * 16u + 2u * g], x1 = X[(x[t] + b) * 16u + 2u * g + 1u];
+                    float s = XS[i][g & 3u], m = s * float(XL[i][g & 3u]);
+                    EVERY(r) sum[r][t] += by[r].x * s * float(dots(ivec4((a[r] >> (4u * n)) & 0x0f0f0f0fu), x0, dots(ivec4((c[r] >> (4u * n)) & 0x0f0f0f0fu), x1, 0))) - by[r].y * m;
+                }
+            }
+        }
+    }
+#else
+    uint stride = p.blocks * 13u + (p.blocks + 7u) / 8u;
+    EVERY(r) base[r] = (gl_WorkGroupID.x * NR + r) * stride * ROWS + lane;
+    for (uint b = 0u; b < p.blocks; b++) {
+        float d[NR];
+        ivec4 scales[NR];
+        EVERY(r) {
+            d[r] = 0.25 * unpackHalf2x16(W[base[r] + (p.blocks * 13u + b / 8u) * ROWS][(b & 7u) / 2u])[b & 1u];
+            scales[r] = ivec4(W[base[r] + (b * 13u + 12u) * ROWS]);
+        }
+        [[unroll]] for (uint n = 0u; n < 4u; n++) {
+            uvec4 a[NR], c[NR], e[NR];
+            EVERY(r) { uint at = base[r] + (b * 13u + 3u * n) * ROWS; a[r] = W[at]; c[r] = W[at + ROWS]; e[r] = W[at + 2u * ROWS]; }
+            EACH(t) {
+                uint i = (x[t] + b) * 16u + 4u * n;
+                ivec4 x0 = X[i], x1 = X[i + 1u], x2 = X[i + 2u], x3 = X[i + 3u];
+                vec2 by = n % 2u == 0u ? XS[i / 8u].xy : XS[i / 8u].zw;
+                EVERY(r) {
+                    ivec4 rest = ivec4(((a[r] << 6u) & 0xc0c0c0c0u) | ((c[r] << 4u) & 0x30303030u) | ((e[r] << 2u) & 0x0c0c0c0cu));
+                    int s = scales[r][n];
+                    sum[r][t] += d[r] * (by.x * float(bitfieldExtract(s, 0, 8) * dots(ivec4(a[r] & 0xfcfcfcfcu), x0, 0) + bitfieldExtract(s, 8, 8) * dots(ivec4(c[r] & 0xfcfcfcfcu), x1, 0))
+                                       + by.y * float(bitfieldExtract(s, 16, 8) * dots(ivec4(e[r] & 0xfcfcfcfcu), x2, 0) + bitfieldExtract(s, 24, 8) * dots(rest, x3, 0)));
+                }
+            }
+        }
+    }
+#endif
+    EACH(t) EVERY(r) {
+        uint at = p.first + (token + t) * p.stride + (gl_WorkGroupID.x * NR + r) * ROWS + lane;
+        if (token + t < p.tokens) Y[at] = p.add != 0u ? Y[at] + sum[r][t] : sum[r][t];
+    }
+}

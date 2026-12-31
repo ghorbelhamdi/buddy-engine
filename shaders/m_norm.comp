@@ -3,7 +3,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 // The input of a block: RMS norm of the state with the layer's weights (or the vector as it is), as floats and as int8 in
-// groups of 32 with their sums over 16 and 32. A workgroup a token.
+// groups of 32 with their sums. A workgroup a token.
 #define W 2048u
 layout(local_size_x=256) in;
 layout(set=0,binding=0,std430) readonly buffer Ib { vec4 I[]; };
@@ -11,8 +11,7 @@ layout(set=0,binding=1,std430) readonly buffer Nb { vec4 N[]; };
 layout(set=0,binding=2,std430) writeonly buffer Hb { vec4 H[]; };
 layout(set=0,binding=3,std430) writeonly buffer Xb { uint X[]; };
 layout(set=0,binding=4,std430) writeonly buffer XSb { float XS[]; };
-layout(set=0,binding=5,std430) writeonly buffer XMb { int XM[]; };
-layout(set=0,binding=6,std430) writeonly buffer XLb { int XL[]; };
+layout(set=0,binding=5,std430) writeonly buffer XLb { int XL[]; };
 layout(push_constant) uniform P { float epsilon; uint plain; } p;
 shared float red[256];
 shared int sums[256];
@@ -45,7 +44,6 @@ void main() {
     }
     sums[lane] = sum;
     barrier();
-    if ((lane & 1u) == 0u) XM[t * (W / 16u) + lane / 2u] = sums[lane] + sums[lane + 1u];
     if ((lane & 3u) == 0u) {
         XS[t * (W / 32u) + lane / 4u] = d;
         XL[t * (W / 32u) + lane / 4u] = sums[lane] + sums[lane + 1u] + sums[lane + 2u] + sums[lane + 3u];

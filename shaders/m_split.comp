@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Attention over 128 earlier tokens for the 16 heads that share a key head: scores, and the values weighted by their
+// softmax within these 128. m_merge puts the parts together. Grid (2 key heads, blocks of 128 tokens, tokens).
+// A lane has four keys and four heads in its registers, then four heads and 8 values, so that what it loads serves often.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer QHb { uvec4 Q[]; };       // [token][32 heads][16]: half floats
+layout(set=0,binding=1,std430) readonly buffer KCb { uvec4 K[]; };       // [128 tokens][2][16][token]
+layout(set=0,binding=2,std430) readonly buffer VCb { uvec4 V[]; };       // [token][2][16]
+layout(set=0,binding=3,std430) readonly buffer Ab { uint AT; };          // the first token's position
+layout(set=0,binding=4,std430) writeonly buffer Pb { vec4 PART[]; };     // [token][32 heads][block][33]: 128 sums; largest score, sum of the weights
+layout(push_constant) uniform P { uint first; uint blocks; } p;          // first token of this dispatch; blocks in PART (0: the grid's)
+shared vec4 s[4][128];      // [heads / 4][key]: a component a head
+shared vec4 red[128];
+vec4 low(uvec4 a) { return vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y)); }
+vec4 high(uvec4 a) { return vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w)); }
+#define FOUR(i) [[unroll]] for (uint i = 0u; i < 4u; i++)
+void main() {
+    uint lane = gl_LocalInvocationID.x, side = gl_WorkGroupID.x, block = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    uint n = AT + p.first + t + 1u, blocks = p.blocks != 0u ? p.blocks : gl_NumWorkGroups.y;
+    if (block * 128u >= n) return;
+    uint count = min(128u, n - block * 128u), hb = lane / 32u, a = lane % 32u;
+    {
+        uint kb = (block * 2u + side) * 16u, qb = ((p.first + t) * 32u + side * 16u + hb * 4u) * 16u;
+        vec4 sum[4];
+        FOUR(k) sum[k] = vec4(0.0);
+        for (uint e = 0u; e < 16u; e++) {
+            uvec4 key[4], q[4];
+            FOUR(k) key[k] = K[(kb + e) * 128u + a + 32u * k];
+            FOUR(i) q[i] = Q[qb + i * 16u + e];
+            vec4 q0[4], q1[4];
+            FOUR(i) { q0[i] = low(q[i]); q1[i] = high(q[i]); }
+            FOUR(k) {
+                vec4 k0 = low(key[k]), k1 = high(key[k]);
+                FOUR(i) sum[k][i] += dot(q0[i], k0) + dot(q1[i], k1);
+            }
+        }
+        FOUR(k) s[hb][a + 32u * k] = a + 32u * k < count ? sum[k] * inversesqrt(128.0) : vec4(-3.0e38);
+    }
+    barrier();
+    // the largest score and the sum of the weights of four heads: 32 lanes with four keys each, then one of eight, then one
+#define REDUCE(op) \
+    barrier(); \
+    if (a < 4u) { vec4 v = red[lane]; for (uint i = 1u; i < 8u; i++) v = op(v, red[lane + 4u * i]); red[lane] = v; } \
+    barrier(); \
+    if (a == 0u) red[lane] = op(op(red[lane], red[lane + 1u]), op(red[lane + 2u], red[lane + 3u]));  \
+    barrier();
+    red[lane] = max(max(s[hb][a], s[hb][a + 32u]), max(s[hb][a + 64u], s[hb][a + 96u]));
+    REDUCE(max)
+    vec4 most = red[lane - a], total = vec4(0.0);
+    barrier();
+    FOUR(k) { vec4 w = a + 32u * k < count ? exp(s[hb][a + 32u * k] - most) : vec4(0.0); s[hb][a + 32u * k] = w; total += w; }
+    red[lane] = total;
+#define PLUS(x, y) ((x) + (y))
+    REDUCE(PLUS)
+    if (a == 0u) total = red[lane];
+    vec4 o0[4], o1[4];
+    FOUR(i) { o0[i] = vec4(0.0); o1[i] = vec4(0.0); }
+    uint e = lane % 16u, odd = (lane / 16u) % 2u;
+    barrier();
+    for (uint j = odd; j < count; j += 2u) {
+        uvec4 v = V[((block * 128u + j) * 2u + side) * 16u + e];
+        vec4 v0 = low(v), v1 = high(v), w = s[hb][j];
+        FOUR(i) { o0[i] += w[i] * v0; o1[i] += w[i] * v1; }
+    }
+    barrier();
+    // (two lanes for the even and the odd tokens; s is free now: 8 vec4 for each of 64 lanes)
+    uint pair = hb * 16u + e;
+    if (odd == 1u) FOUR(i) { s[i][pair] = o0[i]; s[i][pair + 64u] = o1[i]; }
+    barrier();
+    if (odd == 0u) FOUR(i) {
+        uint to = (t * 32u + side * 16u + hb * 4u + i) * blocks + block;
+        PART[to * 33u + 2u * e] = o0[i] + s[i][pair];
+        PART[to * 33u + 2u * e + 1u] = o1[i] + s[i][pair + 64u];
+        if (e == 0u) PART[to * 33u + 32u] = vec4(most[i], total[i], 0.0, 0.0);
+    }
+}

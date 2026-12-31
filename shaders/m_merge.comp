@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Attention, the last part: the blocks' sums together, times the gate, as int8 for the output matrix. Grid (32 heads,
+// tokens).
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Pb { float PART[]; };     // m_split
+layout(set=0,binding=1,std430) readonly buffer Gb { float GATE[]; };     // [token][4096]
+layout(set=0,binding=2,std430) readonly buffer Ab { uint AT; };          // the first token's position
+layout(set=0,binding=3,std430) writeonly buffer Qb { uint Q[]; };
+layout(set=0,binding=4,std430) writeonly buffer QSb { float QS[]; };
+layout(set=0,binding=5,std430) writeonly buffer QLb { int QL[]; };
+layout(push_constant) uniform P { uint first; uint blocks; } p;          // as in m_split
+#define SUMS
+#include "m_quant.glsl"
+void main() {
+    uint lane = gl_LocalInvocationID.x, head = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint blocks = (AT + p.first + t) / 128u + 1u, from = (t * 32u + head) * (p.blocks != 0u ? p.blocks : blocks) * 132u;
+    float most = -3.0e38, total = 0.0, sum = 0.0;
+    for (uint b = 0u; b < blocks; b++) most = max(most, PART[from + b * 132u + 128u]);
+    for (uint b = 0u; b < blocks; b++) {
+        float w = exp(PART[from + b * 132u + 128u] - most);
+        total += w * PART[from + b * 132u + 129u];
+        sum += w * PART[from + b * 132u + lane];
+    }
+    uint at = ((p.first + t) * 32u + head) * 128u;
+    h[lane] = sum / total / (1.0 + exp(-GATE[at + lane]));
+    quantise(lane, at / 32u);
+}

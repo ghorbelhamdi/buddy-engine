@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// h = silu(gate) * up of a dense block, as int8 for its down matrix. Grid (hidden / 128, tokens).
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Gb { float GU[]; };   // [token][hidden] of gate, then from `up` on of up
+layout(set=0,binding=1,std430) writeonly buffer Qb { uint Q[]; };
+layout(set=0,binding=2,std430) writeonly buffer QSb { float QS[]; };
+layout(set=0,binding=3,std430) writeonly buffer QLb { int QL[]; };
+layout(push_constant) uniform P { uint hidden; uint up; } p;
+#define SUMS
+#include "m_quant.glsl"
+void main() {
+    uint lane = gl_LocalInvocationID.x, first = gl_WorkGroupID.y * p.hidden + gl_WorkGroupID.x * 128u;
+    float g = GU[first + lane];
+    h[lane] = GU[p.up + first + lane] * g / (1.0 + exp(-g));
+    quantise(lane, first / 32u);
+}
