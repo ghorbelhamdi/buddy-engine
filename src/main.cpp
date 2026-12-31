@@ -9,7 +9,7 @@
 #include "gpu_layers.hpp"
 #endif
 #include "prefix.hpp"
-#include "mcpm/model.hpp"
+#include "mcpm/reference.hpp"
 #ifdef BUDDY_SERVER
 #include "session.hpp"
 #endif
@@ -35,6 +35,35 @@ static size_t memory_available() {
     while(std::getline(f,line)) if(line.starts_with("MemAvailable:")) return size_t(std::strtoull(line.c_str()+13,nullptr,10))*1024;
     return 0;
 }
+// MiniCPM5 on the CPU, for checks: its fast path is not there yet.
+static void run_slowly(const Model& m,const mcpm::Weights& weights,View cmd,std::span<char*> args,bool round,bool timings) {
+    mcpm::Reference ref(weights);
+    if(round) ref.round=[](const Tensor&,Output x) {mcpm::round_inputs(x);};
+    auto write=[](const Vec& scores) {
+        std::cout.write(reinterpret_cast<const char*>(scores.data()),std::streamsize(scores.size()*sizeof(float))).flush();
+    };
+    if(cmd!="generate") {
+        std::vector<uint32_t> ids;
+        for(auto arg:args) ids.push_back(number(arg));
+        require(!ids.empty(),"no tokens");
+        if(cmd=="forward") for(auto id:ids) write(ref.next({&id,1}));
+        else for(auto& state:ref.forward(ids)) write(ref.scores({state})[0]);
+        return;
+    }
+    require(args.size()==2,"generate MAX_TOKENS TEXT");
+    Tokenizer tok(m.main);
+    auto ids=tok.encode(args[1],true);
+    using Clock=std::chrono::steady_clock;
+    auto since=[](Clock::time_point t) {return std::chrono::duration<double>(Clock::now()-t).count();};
+    for(uint32_t n=0,limit=number(args[0]);n<limit;n++) {
+        const auto start=Clock::now();
+        const auto id=greedy(ref.next(ids));
+        if(timings) std::cerr<<ids.size()<<" tokens in "<<since(start)<<" s\n";
+        if(tok.ends_answer(id)) break;
+        std::cout<<tok.piece(id)<<std::flush;
+        ids={id};
+    }
+}
 int main(int argc, char** argv) try {
 #ifdef __ANDROID__
     if(argc && argv[0][0]=='/') prefix::executable=argv[0];
@@ -47,7 +76,7 @@ int main(int argc, char** argv) try {
     bool use_npu=false;
     size_t budget=0,budget_max=0, readers=4, prefetch=0;
     const char* saved=nullptr;
-    bool adaptive=false,direct=true,vulkan=false,gpu_experts=false,gpu_layers=false,gpu_output=false,parallel_experts=false,timings=false,profile=false,mtp=false;
+    bool adaptive=false,direct=true,vulkan=false,gpu_experts=false,gpu_layers=false,gpu_output=false,parallel_experts=false,timings=false,profile=false,mtp=false,round=false;
     while(argc>=2) {
         View flag=argv[1];
         if(flag=="--prefix-state") {
@@ -58,6 +87,7 @@ int main(int argc, char** argv) try {
             require(gguf_dot::available,"--gguf-dot requires a DOTPROD build");
             gguf_dot::enabled=true; --argc; ++argv; continue;
         }
+        if(flag=="--round-inputs") {round=true; --argc; ++argv; continue;}
         if(flag=="--npu") {use_npu=true; --argc; ++argv; continue;}
         if(flag=="--thermal") { adaptive=true; --argc; ++argv; continue; }
         if(flag=="--mtp") { mtp=true; --argc; ++argv; continue; }
@@ -94,10 +124,17 @@ int main(int argc, char** argv) try {
     View cmd=argv[3];
     bool saving=cmd=="save-prefix", serving=cmd=="serve";
     if(m.kind==Family::minicpm5) {
-        mcpm::Weights check(m);
+        mcpm::Weights weights(m);
+        if(cmd=="generate" || cmd=="forward" || cmd=="batch") {
+            require(!budget && !use_npu && !gguf_dot::enabled && !adaptive && !vulkan && !gpu_experts && !gpu_output && !mtp && !saved,
+                    "MiniCPM5 runs only on the CPU, slowly, in this version: no options but --timings and --round-inputs");
+            run_slowly(m,weights,cmd,{argv+4,size_t(argc-4)},round,timings);
+            return 0;
+        }
         require(cmd=="inspect" || cmd=="encode" || cmd=="render" || cmd=="render-prefix" || cmd=="row",
-                "MiniCPM5 files can be read, but the model does not run in this version");
+                "MiniCPM5 can only be checked, slowly, in this version: generate, forward, batch");
     }
+    require(!round,"--round-inputs is for MiniCPM5");
     require(!(mtp || saved) || cmd=="generate" || saving || serving,"prefix and draft options require generate, save-prefix or serve");
     require(!adaptive || saving || serving || cmd=="generate" || cmd=="batch" || cmd=="forward",
             "--thermal needs an inference command");
