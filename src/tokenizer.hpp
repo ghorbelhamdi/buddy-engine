@@ -15,6 +15,9 @@ class Tokenizer {
     std::vector<Id> special;
     std::array<Id,256> bytes{};
     std::array<int,512> reverse{};
+    Family kind_of;
+    std::vector<Id> ends;                  // tokens that end an answer, the one that closes a turn first
+    std::array<bool,256> marker_start{};   // the first bytes of control tokens
 
     static unsigned rune(View s,size_t& pos) {
         unsigned a=uint8_t(s[pos++]);
@@ -81,10 +84,32 @@ class Tokenizer {
         for(auto& node:nodes) if(node.id!=missing) out.push_back(node.id);
     }
 
+    // MiniCPM5 cuts the digits of a text into threes from the left, before anything else, and each part between them is
+    // split as a text of its own.
     void regular(View s,std::vector<Id>& out) const {
+        if(kind_of==Family::qwen4) return words(s,out);
+        size_t start=0,run=0;   // of the part being read, and the digits it begins with
+        for(size_t p=0;p<s.size();) {
+            const size_t at=p;
+            const bool digit=kind(rune(s,p))==3;
+            if(run==3 || (run && !digit) || (!run && digit)) {
+                if(at>start) words(s.substr(start,at-start),out);
+                start=at;
+                run=0;
+            }
+            if(digit) ++run;
+        }
+        if(start<s.size()) words(s.substr(start),out);
+    }
+    void words(View s,std::vector<Id>& out) const {
+        const bool marks=kind_of==Family::qwen4;   // combining marks belong to words, else they are like punctuation
         std::vector<size_t> offsets;
         std::vector<int> k;
-        for(size_t p=0;p<s.size();) { offsets.push_back(p); k.push_back(kind(rune(s,p))); }
+        for(size_t p=0;p<s.size();) {
+            offsets.push_back(p);
+            const int c=kind(rune(s,p));
+            k.push_back(c==2 && !marks?0:c);
+        }
         offsets.push_back(s.size());
         size_t n=k.size();
         k.insert(k.end(),3,-1);
@@ -98,12 +123,17 @@ class Tokenizer {
                     for(char c:suffix) if(!match || (s[p++]|32)!=c) {match=false;break;}
                     if(match) {j=i+1+suffix.size();break;}
                 }
+                // (the long s is an s to a rule that ignores case)
+                if(!marks && j==i && s.substr(offsets[i]+1).starts_with("\u017f")) j=i+2;
             }
             if(j==i) {
                 if(word(i) || ((k[i]==0 || k[i]==4) && word(i+1))) {
                     j=i+1;
                     while(word(j)) ++j;
-                } else if(k[i]==3) ++j;
+                } else if(k[i]==3) {
+                    ++j;
+                    while(!marks && k[j]==3) ++j;
+                }
                 else if(k[i]==0 || (s[offsets[i]]==' ' && k[i+1]==0)) {
                     j=i+1;
                     while(k[j]==0) ++j;
@@ -120,9 +150,9 @@ class Tokenizer {
         }
     }
 public:
-    explicit Tokenizer(const Shard& shard) {
+    explicit Tokenizer(const Shard& shard):kind_of(family(shard)) {
         auto& m=shard.meta;
-        require(m.at("tokenizer.ggml.pre").text()=="qwen4","wrong pretokenizer");
+        require(m.at("tokenizer.ggml.pre").text()==(kind_of==Family::qwen4?"qwen4":"minicpm5"),"wrong pretokenizer");
         reverse.fill(-1); bytes.fill(missing);
         int next=256;
         for(int b=0;b<256;++b) {
@@ -145,6 +175,14 @@ public:
             }
         }
         for(Id i:bytes) require(i!=missing,"incomplete byte vocabulary");
+        if(auto eos=m.find("tokenizer.ggml.eos_token_id");eos!=m.end()) ends.push_back(Id(eos->second.number()));
+        if(kind_of==Family::minicpm5) {
+            // The file names only the end of a text; a turn ends with a marker of its own.
+            auto turn=std::find_if(special.begin(),special.end(),[&](Id i){return pieces[i]=="<|im_end|>";});
+            require(turn!=special.end(),"missing end of turn");
+            if(std::ranges::find(ends,*turn)==ends.end()) ends.insert(ends.begin(),*turn);
+            for(Id i:special) marker_start[uint8_t(pieces[i][0])]=true;
+        } else marker_start['<']=true;
         std::sort(special.begin(),special.end(),[&](Id a,Id b){return pieces[a].size()>pieces[b].size();});
         auto& rules=m.at("tokenizer.ggml.merges").strings;
         merges.reserve(rules.size());
@@ -159,6 +197,11 @@ public:
         }
     }
     View piece(Id id) const {return pieces.at(id);}
+    bool ends_answer(Id id) const {return std::ranges::find(ends,id)!=ends.end();}
+    Id turn_end() const {
+        require(!ends.empty(),"missing end token");
+        return ends.front();
+    }
     // specials: markers in the text become control tokens, except in the ranges of ordinary (in order, as begin and
     // end offsets). A text without markers there gives the same tokens with and without those ranges.
     std::vector<Id> encode(View text,bool specials,std::span<const std::pair<size_t,size_t>> ordinary={}) const {
@@ -170,7 +213,7 @@ public:
                 if(!ordinary.empty() && ordinary.front().first<=i) {i=ordinary.front().second;continue;}
                 auto rest=text.substr(i,(ordinary.empty()?text.size():ordinary.front().first)-i);
                 Id hit=missing;
-                if(text[i]=='<') for(auto id:special) {
+                if(marker_start[uint8_t(text[i])]) for(auto id:special) {
                     if(rest.starts_with(pieces[id])) { hit=id; break; }
                 }
                 if(hit==missing) {++i;continue;}

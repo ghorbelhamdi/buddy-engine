@@ -141,7 +141,7 @@ class Session {
     using Tokens=std::span<const uint32_t>;
     Reference ref;
     Tokenizer tokenizer;
-    uint32_t eos;
+    uint32_t eos;   // the token that closes a turn (an answer can have others: Tokenizer::ends_answer)
     bool mtp,adaptive,integer,warm=false;
     size_t resumable=0;   // tokens read by whole steps in a request that did not finish (see generate)
     const char* seed;
@@ -335,7 +335,7 @@ class Session {
         for(;;) {
             for(uint32_t token:next) {
                 check();
-                if(token==eos) return finish(true);
+                if(tokenizer.ends_answer(token)) return finish(true);
                 ++produced;
                 if(!emit(tokenizer.piece(token)) || produced==limit) return finish(false);
                 last=token;
@@ -460,7 +460,7 @@ public:
     }
     Session(const Model& m,ExpertCache* cache,bool draft,bool thermal,bool gpu_output,
             bool parallel,bool profile,const char* saved,hexagon::Mixer* npu=nullptr)
-        :ref(m,cache),tokenizer(m.main),eos(m.main.meta.at("tokenizer.ggml.eos_token_id").number()),
+        :ref(m,cache),tokenizer(m.main),eos(tokenizer.turn_end()),
          mtp(draft),adaptive(thermal),integer(gguf_dot::enabled),seed(saved),
          disk(saved?nullptr:std::getenv("BUDDY_SYSTEM_CACHE_DIR")) {
         ref.npu=npu;
