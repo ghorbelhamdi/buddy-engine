@@ -89,6 +89,39 @@ inline packed::Codes expert_block(uint32_t encoding,const uint8_t* row,size_t bl
     return w;
 }
 
+// Three bits: 256 weights in 110 bytes. 32 bytes with a high bit each, 64 with two low bits each, 12 with sixteen 6-bit
+// scales (the low four bits of all, then the high two), and the scale of the block.
+inline void unpack3(const uint8_t* src,std::span<float> out) {
+    require(out.size()%256==0,"bad row size");
+    for(size_t start=0;start<out.size();start+=256,src+=110) {
+        const float scale=half(load<uint16_t>(src+108));
+        const uint8_t* s=src+96;
+        for(unsigned g=0;g<16;g++) {
+            const int low=(s[g%8]>>(g<8?0:4))&15, high=(s[8+g%4]>>(2*(g/4)))&3;
+            const float step=scale*((low | high<<4)-32);
+            for(unsigned i=16*g;i<16*g+16;i++) {
+                const unsigned byte=i%32;
+                const int two=(src[32+i/128*32+byte]>>(2*(i/32%4)))&3, top=(src[byte]>>(i/32))&1;
+                out[start+i]=step*(two+4*top-4);
+            }
+        }
+    }
+}
+// Six bits: 256 weights in 210 bytes. 128 bytes with four low bits each, 64 with two high bits each, 16 signed scales,
+// and the scale of the block.
+inline void unpack6(const uint8_t* src,std::span<float> out) {
+    require(out.size()%256==0,"bad row size");
+    for(size_t start=0;start<out.size();start+=256,src+=210) {
+        const float scale=half(load<uint16_t>(src+208));
+        for(unsigned i=0;i<256;i++) {
+            const unsigned half_block=i/128, part=i/32%4, byte=i%32;
+            const int low=(src[64*half_block+32*(part%2)+byte]>>(4*(part/2)))&15;
+            const int high=(src[128+32*half_block+byte]>>(2*part))&3;
+            out[start+i]=scale*int8_t(src[192+i/16])*((low | high<<4)-32);
+        }
+    }
+}
+
 // Scalar reference path. Rows of a tensor with rotated() weights come out as stored, for rotated inputs. A row is contiguous, including when addressing
 // the third (expert) dimension as expert * rows_per_expert + output.
 inline void decode(const Tensor& tensor,size_t row,std::span<float> out) {
@@ -114,7 +147,9 @@ inline void decode(const Tensor& tensor,size_t row,std::span<float> out) {
         }
         return;
     }
-    const size_t width=type==8 || type==20 ? 32 : 256;
+    if(type==11) return unpack3(src,out);
+    if(type==14) return unpack6(src,out);
+    const size_t width=type==2 || type==3 || type==6 || type==8 || type==20 ? 32 : 256;
     require(n%width==0,"bad row size");
     const auto step=tensor.stride/(n/width);
     for(size_t start=0;start<n;start+=width,src+=step) {
@@ -122,6 +157,23 @@ inline void decode(const Tensor& tensor,size_t row,std::span<float> out) {
         float scale=half(load<uint16_t>(src));
         if(type==8) {
             for(int i=0;i<32;++i) y[i]=scale*int8_t(src[2+i]);
+        } else if(type==2) {
+            for(int i=0;i<16;++i) {
+                y[i]=scale*((src[2+i]&15)-8);
+                y[i+16]=scale*((src[2+i]>>4)-8);
+            }
+        } else if(type==3) {
+            const float base=half(load<uint16_t>(src+2));
+            for(int i=0;i<16;++i) {
+                y[i]=scale*(src[4+i]&15)+base;
+                y[i+16]=scale*(src[4+i]>>4)+base;
+            }
+        } else if(type==6) {
+            const auto high=load<uint32_t>(src+2);
+            for(int i=0;i<16;++i) {
+                y[i]=scale*(int((src[6+i]&15) | ((high>>i)&1)<<4)-16);
+                y[i+16]=scale*(int((src[6+i]>>4) | ((high>>(i+16))&1)<<4)-16);
+            }
         } else if(type==20) {
             for(int i=0;i<16;++i) {
                 y[i]=scale*kvalues_iq4nl[src[2+i]&15];

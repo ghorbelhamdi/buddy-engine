@@ -298,6 +298,15 @@ struct Directory {
     }
 };
 
+// The models this engine knows, by the file's architecture.
+enum class Family {qwen4, minicpm5};
+inline Family family(const Directory& d) {
+    auto name=d.meta.at("general.architecture").text();
+    if(name=="minicpm5_moe") return Family::minicpm5;
+    require(name=="qwen4exp","wrong architecture");
+    return Family::qwen4;
+}
+
 struct Shard : Directory {
     Mapping file;
     explicit Shard(const char* path,bool foreign=false):file(path) {
@@ -308,6 +317,7 @@ struct Shard : Directory {
 
 struct Model {
     Shard main;
+    Family kind;
     std::vector<std::unique_ptr<Shard>> shards;
     std::map<View,const Tensor*> index;
     std::unique_ptr<Shard> overrides;
@@ -315,8 +325,7 @@ struct Model {
     Model(const char* first,const char* second,const char* overlay=nullptr)
         :Model(std::vector<const char*>{first,second},overlay) {}
     explicit Model(const std::vector<const char*>& paths,const char* overlay=nullptr)
-        :main(paths.at(0)) {
-        require(main.meta.at("general.architecture").text()=="qwen4exp","wrong architecture");
+        :main(paths.at(0)),kind(family(main)) {
         size_t count=main.tensors.size();
         for(size_t i=1;i<paths.size();++i) {
             shards.push_back(std::make_unique<Shard>(paths[i]));
@@ -335,7 +344,9 @@ struct Model {
                 require(index.emplace(t.name,&t).second,"duplicate tensor");
             }
         }
-        require(index.contains("per_layer_token_embd.weight"),"missing PLE table");
+        require(kind!=Family::qwen4 || index.contains("per_layer_token_embd.weight"),"missing PLE table");
+        require(kind==Family::qwen4 || !overlay,"overlays are for Qwen4 files");
+        require(index.contains("token_embd.weight"),"missing embedding table");
         require(at("token_embd.weight").dim[1]==main.meta.at("tokenizer.ggml.tokens").count,
                 "vocabulary size mismatch");
         if(overlay) {
@@ -363,7 +374,7 @@ struct Model {
             }
             for(auto w:widths) require(signs.contains(w),"missing rotation signs");
         }
-        if(const char* v=std::getenv("BUDDY_PIN_CORE"); v && *v=='1') {
+        if(const char* v=std::getenv("BUDDY_PIN_CORE"); v && *v=='1' && kind==Family::qwen4) {
             pin_core();
             std::fprintf(stderr,"pinned %zu core tensors, %.1f MiB\n",pinned.size(),pinned_bytes/1048576.0);
         }
