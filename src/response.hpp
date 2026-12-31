@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api.hpp"
+#include "mcpm/calls.hpp"
 #include <ctime>
 
 namespace buddy::service {
@@ -18,8 +19,10 @@ class Reply {
     std::function<void(View)> draft;
     std::string id;
     Json base;
-    bool thinking,tool=false,stopped=false;
+    const bool lines;        // the model's format puts line breaks around the parts of an answer (MiniCPM5)
+    bool thinking,tool=false,stopped=false,opening=false;
     std::string pending,plain,reasoning;
+    std::string dropped;     // a line break before the first call: part of the format if the calls are good
     size_t produced=0,shown=0;
 
     void chunk(Json delta,const Json& finish=nullptr) {
@@ -65,11 +68,23 @@ class Reply {
         }
         while(!tool) {
             auto visible=View(pending).substr(0,pending.size()-held);
-            View marker=thinking?"</think>":"<tool_call>";
+            if(opening) {
+                // The empty line after the thinking belongs to neither part.
+                const auto n=std::min(visible.size(),visible.find_first_not_of('\n'));
+                pending.erase(0,n);
+                visible=View(pending).substr(0,pending.size()-held);
+                if(!visible.empty()) opening=false;
+            }
+            View marker=thinking?"</think>":lines?minicpm5::call_marker:"<tool_call>";
             bool detect=thinking || !req.functions.empty();
             auto pos=detect?visible.find(marker):View::npos;
             if(pos!=View::npos) {
-                append(visible.substr(0,pos));
+                auto text=visible.substr(0,pos);
+                while(lines && text.ends_with('\n') && (thinking || dropped.empty())) {
+                    text.remove_suffix(1);
+                    if(!thinking) dropped="\n";
+                }
+                append(text);
                 if(!thinking) {
                     pending.erase(0,pos);
                     tool=true;
@@ -77,9 +92,12 @@ class Reply {
                 }
                 pending.erase(0,pos+marker.size());
                 thinking=false;
+                opening=lines;
                 continue;
             }
-            size_t n=boundary(visible,visible.size()-(detect?partial(visible,marker):0));
+            size_t n=visible.size()-(detect?partial(visible,marker):0);
+            while(lines && detect && n && visible[n-1]=='\n') --n;   // (not known yet whose line break it is)
+            n=boundary(visible,n);
             append(visible.substr(0,n));
             pending.erase(0,n);
             break;
@@ -94,7 +112,7 @@ public:
     Reply(const Request& request,const Plan& job,std::string name,std::string identifier,Send sender,
           std::function<void(View)> drafts={})
         :req(request),plan(job),send(std::move(sender)),draft(std::move(drafts)),id(std::move(identifier)),
-         thinking(req.chat.effort!="off") {
+         lines(req.family==Family::minicpm5),thinking(req.chat.effort!="off") {
         base={{"id","chatcmpl-"+id},{"object",send?"chat.completion.chunk":"chat.completion"},
               {"created",std::time(nullptr)},{"model",std::move(name)}};
     }
@@ -105,7 +123,7 @@ public:
         bool complete=eos || stopped;
         Json calls;
         Message answer;
-        if(tool && complete) calls=decode_calls(pending,req.functions,id,plan.remember && eos?&answer:nullptr);
+        if(tool && complete) calls=(lines?minicpm5::decode_calls:decode_calls)(pending,req.functions,id,plan.remember && eos?&answer:nullptr);
         if(plan.remember) {
             if(eos && !calls.empty()) {
                 answer.role="assistant"; answer.content=plain; answer.reasoning=reasoning;
@@ -113,7 +131,7 @@ public:
             }
             if(completed) completed();
         }
-        if(calls.empty()) append(pending);
+        if(calls.empty()) append(dropped+pending);
         else if(send) {
             for(size_t i=0;i<calls.size();i++) calls[i]["index"]=i;
             chunk({{"tool_calls",calls}});

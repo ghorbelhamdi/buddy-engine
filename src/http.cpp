@@ -60,7 +60,7 @@ struct Lease {
 };
 }
 
-void serve(int port,const std::string& alias,Prepare prepare,Warm warm) {
+void serve(int port,const std::string& alias,Prepare prepare,Warm warm,Family model) {
     const char* key=std::getenv("BUDDY_ENGINE_KEY");
     require(key && *key,"serve requires BUDDY_ENGINE_KEY");
     std::string expected=std::string("Bearer ")+key;
@@ -126,7 +126,7 @@ void serve(int port,const std::string& alias,Prepare prepare,Warm warm) {
         }
         if(!lease->held) {reject(res,503,"Model busy");return;}
         try {
-            auto req=std::make_shared<Request>(parse(r.body));
+            auto req=std::make_shared<Request>(parse(r.body),model);
             auto job=prepare(req->chat,req->limit);
             std::string id=std::to_string(++serial);
             Check check=[closed=r.is_connection_closed]() {

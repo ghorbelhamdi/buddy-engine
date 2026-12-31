@@ -45,13 +45,14 @@ inline Call read_call(std::string id,std::string name,const Json& args) {
     return a;
 }
 struct Request {
+    Family family;
     Chat chat;
     Json functions=Json::object();
     bool stream=false,include_usage=false;
     size_t limit=512;
     std::vector<std::string> stops;
 
-    explicit Request(const Json& b) {
+    explicit Request(const Json& b,Family model=Family::qwen4):family(model) {
         expect(b.is_object());
         stream=b.value("stream",false);
         if(b.contains("stream_options") && !b["stream_options"].is_null())
@@ -86,6 +87,8 @@ struct Request {
         sp.top_p=thinks?0.95f:0.80f;
         sp.top_k=20;
         sp.presence=thinks?0.0f:1.5f;
+        // MiniCPM5's model card asks for the same, except that its thinking has no top_k.
+        if(family==Family::minicpm5 && thinks) sp.top_k=0;
         auto number=[&](const char* key,double lo,double hi,auto& into) {
             if(!b.contains(key) || b.at(key).is_null()) return;
             expect(b.at(key).is_number());
@@ -149,6 +152,35 @@ struct Request {
     }
 };
 
+// The text of an argument as its property's type. Nothing when it does not fit.
+inline std::optional<Json> argument(const Json& schema,View raw) {
+    if(schema.contains("type") && !schema.at("type").is_string()) return std::nullopt;
+    auto type=schema.value("type","string");
+    Json v;
+    if(type=="string") v=std::string(raw);
+    else {
+        try {v=parse(raw);} catch(const std::exception&) {return std::nullopt;}
+        if(!((type=="integer" && v.is_number_integer()) ||
+            (type=="number" && v.is_number()) || (type=="boolean" && v.is_boolean()) ||
+            (type=="array" && v.is_array()) || (type=="object" && v.is_object()))) return std::nullopt;
+    }
+    if(schema.contains("enum")) {
+        auto& values=schema.at("enum");
+        if(std::find(values.begin(),values.end(),v)==values.end()) return std::nullopt;
+    }
+    return v;
+}
+inline void add_call(Json& calls,const std::string& id,const std::string& name,const Json& args,Message* answer) {
+    auto call_id="call_"+id+"_"+std::to_string(calls.size());
+    if(answer) answer->calls.push_back(read_call(call_id,name,args));
+    calls.push_back({{"id",call_id},{"type","function"},
+                     {"function",{{"name",name},{"arguments",args.dump()}}}});
+}
+inline bool complete(const Json& params,const Json& args) {
+    if(params.contains("required")) for(auto& k:params.at("required"))
+        if(!k.is_string() || !args.contains(k.get<std::string>())) return false;
+    return true;
+}
 // A tool call is returned as structured data only after the entire generated
 // tail closes cleanly. The engine never invokes a tool.
 inline Json decode_calls(View text,const Json& functions,const std::string& id,Message* answer=nullptr) {
@@ -185,33 +217,16 @@ inline Json decode_calls(View text,const Json& functions,const std::string& id,M
             if(args.contains(k) || !props.contains(k)) return {};
             if(raw->starts_with("\n")) raw->remove_prefix(1);
             if(raw->ends_with("\n")) raw->remove_suffix(1);
-            auto& schema=props.at(k);
-            if(schema.contains("type") && !schema.at("type").is_string()) return {};
-            auto type=schema.value("type","string");
-            if(type=="string") args[k]=std::string(*raw);
-            else {
-                Json v;
-                try {v=parse(*raw);} catch(const std::exception&) {return {};}
-                if(!((type=="integer" && v.is_number_integer()) ||
-                    (type=="number" && v.is_number()) || (type=="boolean" && v.is_boolean()) ||
-                    (type=="array" && v.is_array()) || (type=="object" && v.is_object()))) return {};
-                args[k]=std::move(v);
-            }
-            if(schema.contains("enum")) {
-                auto& values=schema.at("enum");
-                if(std::find(values.begin(),values.end(),args.at(k))==values.end()) return {};
-            }
+            auto v=argument(props.at(k),*raw);
+            if(!v) return {};
+            args[k]=std::move(*v);
             space();
         }
-        if(params.contains("required")) for(auto& k:params.at("required"))
-            if(!k.is_string() || !args.contains(k.get<std::string>())) return {};
+        if(!complete(params,args)) return {};
         if(!take("</function>")) return {};
         space();
         if(!take("</tool_call>")) return {};
-        auto call_id="call_"+id+"_"+std::to_string(calls.size());
-        if(answer) answer->calls.push_back(read_call(call_id,name,args));
-        calls.push_back({{"id",call_id},{"type","function"},
-                         {"function",{{"name",name},{"arguments",args.dump()}}}});
+        add_call(calls,id,name,args,answer);
         space();
     }
     return calls;

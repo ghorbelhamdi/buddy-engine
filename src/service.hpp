@@ -17,5 +17,5 @@ struct Plan {
 };
 using Prepare=std::function<Plan(const Chat&,size_t)>;
 using Warm=std::function<bool(const Check&)>;   // warm-up job (true: something was computed); check() throws to give way
-void serve(int port,const std::string& alias,Prepare prepare,Warm warm={});
+void serve(int port,const std::string& alias,Prepare prepare,Warm warm={},Family model=Family::qwen4);
 }

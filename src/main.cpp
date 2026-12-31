@@ -9,6 +9,7 @@
 #include "gpu_layers.hpp"
 #endif
 #include "prefix.hpp"
+#include "mcpm/model.hpp"
 #ifdef BUDDY_SERVER
 #include "session.hpp"
 #endif
@@ -92,6 +93,11 @@ int main(int argc, char** argv) try {
     argc-=int(count)-2; argv+=int(count)-2;
     View cmd=argv[3];
     bool saving=cmd=="save-prefix", serving=cmd=="serve";
+    if(m.kind==Family::minicpm5) {
+        mcpm::Weights check(m);
+        require(cmd=="inspect" || cmd=="encode" || cmd=="render" || cmd=="render-prefix" || cmd=="row",
+                "MiniCPM5 files can be read, but the model does not run in this version");
+    }
     require(!(mtp || saved) || cmd=="generate" || saving || serving,"prefix and draft options require generate, save-prefix or serve");
     require(!adaptive || saving || serving || cmd=="generate" || cmd=="batch" || cmd=="forward",
             "--thermal needs an inference command");
@@ -141,7 +147,7 @@ int main(int argc, char** argv) try {
 #endif
         service::serve(int(port),argc==6?argv[5]:"Qwen4-35B-A3B",
             [&](const Chat& chat,size_t limit){return session.prepare(chat,limit);},
-            [&](const service::Check& check){return session.prepare_system(check);});
+            [&](const service::Check& check){return session.prepare_system(check);},m.kind);
 #else
         throw std::runtime_error("serve requires a SERVER=1 build");
 #endif
@@ -201,7 +207,7 @@ int main(int argc, char** argv) try {
         ref.profile=profile;
         if(gpu_output && !saving) ref.enable_gpu_output();
         if(adaptive) ref.enable_thermal();
-        auto eos=m.main.meta.at("tokenizer.ggml.eos_token_id").number();
+        const auto eos=tok.turn_end();
         std::unique_ptr<Speculator> spec;
         if(mtp && (saving || saved || limit>=3)) spec=std::make_unique<Speculator>(ref);
         size_t reused=0;
@@ -247,7 +253,7 @@ int main(int argc, char** argv) try {
             }
             for(uint32_t id:chosen) {
                 ++produced;
-                if(id==eos) {done=true;break;}
+                if(tok.ends_answer(id)) {done=true;break;}
                 std::cout << tok.piece(id) << std::flush;
                 last=id;
             }

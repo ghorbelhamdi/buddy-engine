@@ -44,29 +44,31 @@ struct Chat {
         if(i==View::npos) return {};
         return std::string(s.substr(i,s.find_last_not_of(" \t\r\n")-i+1));
     }
+    // Copy the template's own text from prefix to the closing quote, as it reads in the loaded model.
+    static void literal(Prompt& out,View j,View prefix,char quote='\'') {
+        size_t start=j.find(prefix);
+        require(start!=View::npos,"unsupported tool template");
+        auto end=j.find(quote,start);
+        require(end!=View::npos,"unterminated tool template");
+        for(size_t i=start;i<end;++i) {
+            if(j[i]=='\\' && j[i+1]=='n') {out+="\n";++i;}
+            else out+=j.substr(i,1);
+        }
+    }
     // Byte offset just before a particular assistant message's end token.
     struct AssistantEnd {size_t index,offset=0;};
     Prompt render(const Shard& shard,bool prefix_only=false,AssistantEnd* end=nullptr) const {
         require(effort=="off" || effort=="low" || effort=="high" || effort=="xhigh","bad effort");
+        if(family(shard)==Family::minicpm5) return minicpm5(shard,prefix_only,end);
         Prompt out{"<|im_start|>system\nReasoning effort is set to "+effort+"."};
         if(!schemas.empty()) {
             // Recover the literal tool instructions from the loaded model.
             auto j=shard.meta.at("tokenizer.chat_template").text();
-            auto literal=[&](View prefix) {
-                size_t start=j.find(prefix);
-                require(start!=View::npos,"unsupported tool template");
-                auto end=j.find('\'',start);
-                require(end!=View::npos,"unterminated tool template");
-                for(size_t i=start;i<end;++i) {
-                    if(j[i]=='\\' && j[i+1]=='n') {out+="\n";++i;}
-                    else out+=j.substr(i,1);
-                }
-            };
             out+="\n\n";
-            literal("# Tools\\n");
+            literal(out,j,"# Tools\\n");
             for(auto& schema:schemas) {out.add(schema); out+="\n";}
-            literal("</tools>\\n");
-            literal("<tool_call>\\n<function={function-name}>");
+            literal(out,j,"</tools>\\n");
+            literal(out,j,"<tool_call>\\n<function={function-name}>");
         }
         out+="<|im_end|>\n";
         std::map<std::string,size_t> order;
@@ -108,5 +110,7 @@ struct Chat {
         if(effort=="off") out+="</think>";
         return out;
     }
+    Prompt minicpm5(const Shard& shard,bool prefix_only,AssistantEnd* end) const;   // mcpm/chat.hpp
 };
 }
+#include "mcpm/chat.hpp"
