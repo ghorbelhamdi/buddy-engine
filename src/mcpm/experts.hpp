@@ -47,7 +47,7 @@ private:
     const size_t first;
     std::array<Counts,steps> counts;
     Device::Kernel norm,score,score_many,route,gate_up,down,gate_up_group,down_group,sum;
-    Device::Buffer counts_now,halt,biases,given,h,x,xs,xl,scores,q,qs,parts,sorted,routes;
+    Device::Buffer counts_now,halt,biases,given,h,x,xs,xl,scores,q,qs,parts,jobs,routes;
     std::vector<Layer> layers;
     VkDescriptorSet to_sum{},to_sum_state{};
     VkCommandBuffer scratch{};
@@ -132,8 +132,7 @@ private:
     void apply_many(size_t l,uint32_t tokens,bool add) {
         auto& at=layers[l-first];
         const auto r=routes.as<uint32_t>();
-        auto list=sorted.as<uint32_t>();
-        std::vector<uint32_t> count(size.experts),begin(size.experts);
+        std::vector<uint32_t> count(size.experts),begin(size.experts),list(tokens*used);
         for(size_t t=0;t<tokens;t++) for(size_t k=0;k<used;k++) ++count.at(r[t*record+2*used+k]);
         std::exclusive_scan(count.begin(),count.end(),begin.begin(),0u);
         auto end=begin;
@@ -146,15 +145,17 @@ private:
             const auto part=std::span(order).subspan(from,std::min(arena.room(l),order.size()-from));
             arena.need(l,part);
             from+=part.size();
+            // a job: an expert's place and up to three of its routes
+            auto job=jobs.as<std::array<uint32_t,4>>();
+            uint32_t n=0;
+            for(auto e:part) for(uint32_t i=0;i<count[e];i+=3) {
+                auto& j=job[n++]={arena.place(l,e),UINT32_MAX,UINT32_MAX,UINT32_MAX};
+                for(uint32_t k=0;k<3 && i+k<count[e];k++) j[1+k]=list[begin[e]+i+k];
+            }
             gpu.restart(scratch);
             for(bool second:{false,true}) {
-                const auto& kernel=second?down_group:gate_up_group;
-                const uint32_t together=second?4:3;                 // (tokens a workgroup: NC in the shaders)
-                gpu.use(scratch,kernel,second?at.to_down_group:at.to_gate_up_group);
-                for(auto e:part) {
-                    gpu.push(scratch,kernel,Counts{arena.place(l,e),begin[e],count[e]});
-                    gpu.dispatch(scratch,second?width/256:hidden/256,(count[e]+together-1)/together);
-                }
+                gpu.use(scratch,second?down_group:gate_up_group,second?at.to_down_group:at.to_gate_up_group);
+                gpu.dispatch(scratch,second?width/256:hidden/256,n);
                 gpu.barrier(scratch);
             }
             if(from<order.size()) {
@@ -199,8 +200,8 @@ public:
         route=gpu.kernel(spv::spv_m_router,6,16);
         gate_up=gpu.kernel(spv::spv_m_gate_up,7,0);
         down=gpu.kernel(spv::spv_m_down,5,4);
-        gate_up_group=gpu.kernel(spv::spv_m_gate_up_group,7,12);
-        down_group=gpu.kernel(spv::spv_m_down_group,5,12);
+        gate_up_group=gpu.kernel(spv::spv_m_gate_up_group,7,0);
+        down_group=gpu.kernel(spv::spv_m_down_group,5,0);
         sum=gpu.kernel(spv::spv_m_sum_group,3,4);
 
         constexpr size_t T=together,R=T*used;
@@ -219,7 +220,7 @@ public:
         q=gpu.buffer(R*hidden);
         qs=gpu.buffer(R*hidden/32*4);
         parts=gpu.buffer(R*width*4);
-        sorted=gpu.buffer(R*4);
+        jobs=gpu.buffer((R/3+size.experts)*16);
         to_sum=gpu.set(sum,{&routes,&parts,&y});
         to_sum_state=gpu.set(sum,{&routes,&parts,&state});
         scratch=gpu.record();
@@ -247,8 +248,8 @@ public:
             at.to_gate_up=gpu.set(gate_up,{&at.routes,&x,&xs,&gates,&ups,&q,&qs});
             at.to_down=gpu.set(down,{&at.routes,&q,&qs,&downs,&state});
             at.to_down_alone=gpu.set(down,{&at.routes,&q,&qs,&downs,&y});
-            at.to_gate_up_group=gpu.set(gate_up_group,{&sorted,&x,&xs,&gates,&ups,&q,&qs});
-            at.to_down_group=gpu.set(down_group,{&sorted,&q,&qs,&downs,&parts});
+            at.to_gate_up_group=gpu.set(gate_up_group,{&jobs,&x,&xs,&gates,&ups,&q,&qs});
+            at.to_down_group=gpu.set(down_group,{&jobs,&q,&qs,&downs,&parts});
             const auto recorded=[&](auto&& steps) {
                 const auto c=gpu.record();
                 steps(c);

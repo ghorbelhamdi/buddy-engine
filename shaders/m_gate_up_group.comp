@@ -4,23 +4,19 @@
 #include "m_q3.glsl"
 // Many tokens: one expert over the tokens that use it. A workgroup takes NC of them and NR times 128 rows, so that weights
 // and inputs are each read once for several products (3 and 2: measured the fastest; more need more registers than a lane
-// gets). Routes (token * 16 + rank) come sorted by expert; h and its int8 go to the route's place.
+// gets). A job is an expert's place and up to 3 of its routes (token * 16 + rank; none: all bits set); h goes as int8 to the
+// route's place. All jobs are one dispatch: between dispatches this GPU waits for the last workgroup.
 // (Gate and up have loops of their own: in one, the kernel took eight times as long.)
-#ifndef NC
 #define NC 3u
-#endif
-#ifndef NR
 #define NR 2u
-#endif
 layout(local_size_x=128) in;
-layout(set=0,binding=0,std430) readonly buffer Lb { uint ROUTES[]; };
+layout(set=0,binding=0,std430) readonly buffer Jb { uvec4 JOBS[]; };
 layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };
 layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
 layout(set=0,binding=3,std430) readonly buffer Gb { uvec4 G[]; };
 layout(set=0,binding=4,std430) readonly buffer Ub { uvec4 U[]; };
 layout(set=0,binding=5,std430) writeonly buffer Qb { uint Q[]; };
 layout(set=0,binding=6,std430) writeonly buffer QSb { float QS[]; };
-layout(push_constant) uniform P { uint place; uint first; uint count; } p;
 #include "m_quant.glsl"
 #define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
 #define EVERY(r) [[unroll]] for (uint r = 0u; r < NR; r++)
@@ -50,11 +46,12 @@ layout(push_constant) uniform P { uint place; uint first; uint count; } p;
 void main() {
     uint lane = gl_LocalInvocationID.x, at[NR], route[NC], x[NC];
     float gate[NR][NC], up[NR][NC];
-    // (places past the last route repeat it: the same values are written twice)
-    EACH(t) { route[t] = ROUTES[p.first + min(gl_WorkGroupID.y * NC + t, p.count - 1u)]; x[t] = (route[t] / 16u) * 128u; EVERY(r) { gate[r][t] = 0.0; up[r][t] = 0.0; } }
-    EVERY(r) at[r] = p.place * SLOT + (gl_WorkGroupID.x * NR + r) * GATE_UP * ROWS + lane;
+    uvec4 job = JOBS[gl_WorkGroupID.y];
+    EACH(t) { route[t] = job[1u + t]; if (route[t] == ~0u) route[t] = job.y; x[t] = (route[t] / 16u) * 128u; EVERY(r) { gate[r][t] = 0.0; up[r][t] = 0.0; } }
+    EVERY(r) at[r] = job.x * SLOT + (gl_WorkGroupID.x * NR + r) * GATE_UP * ROWS + lane;
     ROWS_TIMES_X(G, gate)
     ROWS_TIMES_X(U, up)
+    // (a route that stands for none is written again: the same values)
     EVERY(r) EACH(t) {
         h[lane] = up[r][t] / 32.0 * silu(gate[r][t] / 32.0);
         quantise(lane, route[t] * 16u + (gl_WorkGroupID.x * NR + r) * 4u);

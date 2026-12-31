@@ -2,23 +2,18 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "m_q3.glsl"
-// Many tokens: down h of one expert for NC of its routes and NR times 128 rows a workgroup. The result of a route goes to
-// its place.
-#ifndef NC
-#define NC 4u
-#endif
-#ifndef NR
+// Many tokens: down h of one expert for up to NC of its routes and NR times 128 rows a workgroup, by the jobs of
+// m_gate_up_group.comp. The result of a route goes to its place.
+#define NC 3u
 #define NR 2u
-#endif
 layout(local_size_x=128) in;
-layout(set=0,binding=0,std430) readonly buffer Lb { uint ROUTES[]; };
+layout(set=0,binding=0,std430) readonly buffer Jb { uvec4 JOBS[]; };
 layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };
 layout(set=0,binding=2,std430) readonly buffer XSb { float XS[]; };
 layout(set=0,binding=3,std430) readonly buffer Db { uvec4 D[]; };
 layout(set=0,binding=3,std430) readonly buffer D2b { uvec2 D2[]; };
 layout(set=0,binding=3,std430) readonly buffer D1b { uint D1[]; };
 layout(set=0,binding=4,std430) writeonly buffer Yb { float PART[]; };
-layout(push_constant) uniform P { uint place; uint first; uint count; } p;
 #define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
 #define EVERY(r) [[unroll]] for (uint r = 0u; r < NR; r++)
 void main() {
@@ -27,9 +22,10 @@ void main() {
     uvec4 sxy[NR];
     uvec2 sz[NR];
     vec2 d[NR];
-    EACH(t) { route[t] = ROUTES[p.first + min(gl_WorkGroupID.y * NC + t, p.count - 1u)]; EVERY(r) y[r][t] = 0.0; }
+    uvec4 job = JOBS[gl_WorkGroupID.y];
+    EACH(t) { route[t] = job[1u + t]; if (route[t] == ~0u) route[t] = job.y; EVERY(r) y[r][t] = 0.0; }
     EVERY(r) {
-        uint group = p.place * SLOT + (gl_WorkGroupID.x * NR + r) * DOWN, side = group + 13u * ROWS;
+        uint group = job.x * SLOT + (gl_WorkGroupID.x * NR + r) * DOWN, side = group + 13u * ROWS;
         at[r] = group + lane;
         sxy[r] = D[at[r] + 12u * ROWS];
         sz[r] = D2[side * 2u + lane];
