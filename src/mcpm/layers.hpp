@@ -11,6 +11,8 @@ namespace spv {
 #include "spv_m_silu.inc"
 #include "spv_m_dense4.inc"
 #include "spv_m_dense6.inc"
+#include "spv_m_dense4_few.inc"
+#include "spv_m_dense6_few.inc"
 #include "spv_m_dense4_many.inc"
 #include "spv_m_dense6_many.inc"
 }
@@ -45,7 +47,7 @@ private:
     const Weights& weights;
     const Sizes& size;
     Experts& experts;
-    Device::Kernel dense[2][2],prep,split,merge,silu;     // [six bits][many tokens]
+    Device::Kernel dense[2][3],prep,split,merge,silu;     // [six bits][one token; one and few rows; many]
     Device::Buffer at,turn,queries,gates,new_keys,new_values,halves,o,os,ol,s,ss,sl,output_norm;
     std::vector<Layer> layers;
     Dense output;
@@ -56,7 +58,7 @@ private:
 
     // tokens 0: one, as recorded commands take it
     void times(VkCommandBuffer c,const Dense& d,uint32_t tokens,bool add=false,uint32_t first=0,uint32_t stride=0) {
-        const auto& kernel=dense[d.matrix.six][tokens!=0];
+        const auto& kernel=dense[d.matrix.six][tokens?2:d.matrix.rows==512 || (d.matrix.six && d.matrix.rows==256)];
         gpu.use(c,kernel,d.to);
         gpu.push(c,kernel,DensePush{d.matrix.rows,d.matrix.blocks,add,first,stride,std::max(1u,tokens)});
         const uint32_t columns=d.matrix.six?4:8;             // (NC of the kernels for many; their NR is 2)
@@ -73,10 +75,11 @@ private:
     void attention(VkCommandBuffer c,size_t l,uint32_t tokens) {
         auto& a=layers[l];
         normed(c,a.to_norm,tokens);
+        // (In this order: the GPU overlaps dispatches of one kernel, but finishes them before those of another.)
+        times(c,a.value,tokens,false,0,keys);
+        times(c,a.key,tokens,false,0,keys);
         times(c,a.query,tokens,false,0,inner);
         times(c,a.gate,tokens,false,0,inner);
-        times(c,a.key,tokens,false,0,keys);
-        times(c,a.value,tokens,false,0,keys);
         gpu.barrier(c);
         gpu.use(c,prep,a.to_prep);
         if(tokens) gpu.dispatch(c,tokens);
@@ -206,8 +209,10 @@ public:
         require(Experts::together*size.dense*2*4<=experts.parts.size,"too little room for the dense layer");
         dense[0][0]=gpu.kernel(spv::spv_m_dense4,5,24);
         dense[1][0]=gpu.kernel(spv::spv_m_dense6,5,24);
-        dense[0][1]=gpu.kernel(spv::spv_m_dense4_many,5,24);
-        dense[1][1]=gpu.kernel(spv::spv_m_dense6_many,5,24);
+        dense[0][1]=gpu.kernel(spv::spv_m_dense4_few,5,24);
+        dense[1][1]=gpu.kernel(spv::spv_m_dense6_few,5,24);
+        dense[0][2]=gpu.kernel(spv::spv_m_dense4_many,5,24);
+        dense[1][2]=gpu.kernel(spv::spv_m_dense6_many,5,24);
         prep=gpu.kernel(spv::spv_m_prep,8,0);
         split=gpu.kernel(spv::spv_m_split,5,8);
         merge=gpu.kernel(spv::spv_m_merge,6,8);

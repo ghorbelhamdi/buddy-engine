@@ -159,9 +159,9 @@ private:
         features.pNext=&f13;
         GetPhysicalDeviceFeatures2(physical,&features);
         require(f13.shaderIntegerDotProduct,"gpu: needs integer dot products");
-        require(p.limits.maxComputeWorkGroupInvocations>=256 && p.limits.maxComputeWorkGroupSize[0]>=256
+        require(p.limits.maxComputeWorkGroupInvocations>=512 && p.limits.maxComputeWorkGroupSize[0]>=512
                 && p.limits.maxPerStageDescriptorStorageBuffers>=10 && p.limits.maxComputeSharedMemorySize>=16384,
-                "gpu: needs workgroups of 256, 10 buffers a kernel and 16 KiB of shared memory");
+                "gpu: needs workgroups of 512, 10 buffers a kernel and 16 KiB of shared memory");
         GetPhysicalDeviceQueueFamilyProperties(physical,&n,nullptr);
         std::vector<VkQueueFamilyProperties> families(n);
         GetPhysicalDeviceQueueFamilyProperties(physical,&n,families.data());
@@ -199,7 +199,8 @@ private:
         check(CreateQueryPool(device,&t,nullptr,&stamps),"timestamps");
     }
 public:
-    static constexpr uint32_t most_stamps=64;
+    static constexpr uint32_t most_stamps=512;
+    uint32_t marks=0;                        // not 0: every barrier that is recorded writes the timestamp of this number, and the next
     std::string name;
     bool in_pieces=false;                    // buffers without memory of their own are possible
     size_t largest_binding=0;
@@ -351,6 +352,7 @@ public:
         m.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
         m.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_UNIFORM_READ_BIT;
         CmdPipelineBarrier(c,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&m,0,nullptr,0,nullptr);
+        if(marks) stamp(c,marks++);
     }
     void barrier_sizes(VkCommandBuffer c) {
         VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -358,6 +360,7 @@ public:
         m.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_UNIFORM_READ_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
         CmdPipelineBarrier(c,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                            0,1,&m,0,nullptr,0,nullptr);
+        if(marks) stamp(c,marks++);
     }
     // Dispatches before it have read their sizes when a kernel after it writes them. It does not wait for their work.
     void before_sizes_change(VkCommandBuffer c) {
@@ -377,11 +380,14 @@ public:
         if(!i) CmdResetQueryPool(c,stamps,0,most_stamps);
         CmdWriteTimestamp(c,i?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,stamps,i);
     }
-    double milliseconds(uint32_t from,uint32_t to) const {
-        uint64_t t[most_stamps];
-        check(GetQueryPoolResults(device,stamps,0,to+1,sizeof t,t,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT),"timestamps");
-        return double(t[to]-t[from])*double(tick)*1e-6;
+    std::vector<double> milliseconds(uint32_t count) const {
+        std::vector<uint64_t> t(count);
+        check(GetQueryPoolResults(device,stamps,0,count,count*8,t.data(),8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT),"timestamps");
+        std::vector<double> ms;
+        for(auto x:t) ms.push_back(double(x-t[0])*double(tick)*1e-6);
+        return ms;
     }
+    double milliseconds(uint32_t from,uint32_t to) const {const auto t=milliseconds(to+1); return t[to]-t[from];}
     void finish(VkCommandBuffer c) {
         VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         m.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;

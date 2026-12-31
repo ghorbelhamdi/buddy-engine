@@ -13,19 +13,22 @@ layout(set=0,binding=4,std430) buffer Hb { uint HALT; };                 // laye
 layout(set=0,binding=5,std430) writeonly buffer Cb { uint SIZE[]; };     // three a dispatch
 layout(push_constant) uniform P { uint layer; uint experts; float scale; uint sizes; } p;   // sizes: how many to clear, 0: never halt
 shared float share[256];
-shared float key[256];
+shared vec4 keys[64];
 shared uint chosen[16];
 void main() {
     uint e = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, base = p.layer * p.experts;
+    float mine = -1.0e9;
     if (e < p.experts) {
         share[e] = 1.0 / (1.0 + exp(-S[t * p.experts + e]));
-        key[e] = share[e] + BIAS[base + e];
+        mine = share[e] + BIAS[base + e];
     }
+    keys[e / 4u][e % 4u] = mine;
     barrier();
     if (e < p.experts) {
-        uint rank = 0u;
-        float mine = key[e];
-        for (uint j = 0u; j < p.experts; j++) { float k = key[j]; rank += (k > mine || (k == mine && j < e)) ? 1u : 0u; }
+        // how many come before this one: higher, or equal with a lower number
+        uvec4 ahead = uvec4(0u);
+        for (uint j = 0u; j < (p.experts + 3u) / 4u; j++) ahead += mix(uvec4(greaterThan(keys[j], vec4(mine))), uvec4(greaterThanEqual(keys[j], vec4(mine))), lessThan(4u * j + uvec4(0u, 1u, 2u, 3u), uvec4(e)));
+        uint rank = ahead.x + ahead.y + ahead.z + ahead.w;
         if (rank < 16u) chosen[rank] = e;
     }
     barrier();

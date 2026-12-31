@@ -20,7 +20,10 @@
 #define NR 1u
 #endif
 #define ROWS 128u
-layout(local_size_x=128) in;
+#ifndef PARTS
+#define PARTS 1          // lanes a row: they share its blocks
+#endif
+layout(local_size_x=PARTS*128) in;
 layout(set=0,binding=0,std430) readonly buffer Wb { uvec4 W[]; };
 layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };   // [token][blocks][16]
 layout(set=0,binding=2,std430) readonly buffer XSb { vec4 XS[]; };  // [token][blocks][8]: a scale for 32 inputs
@@ -33,15 +36,18 @@ int dots(ivec4 a, ivec4 b, int sum) {
 }
 #define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
 #define EVERY(r) [[unroll]] for (uint r = 0u; r < NR; r++)
+#if PARTS > 1
+shared float red[PARTS * ROWS];   // (one row and token a lane)
+#endif
 void main() {
-    uint lane = gl_LocalInvocationID.x, token = gl_WorkGroupID.y * NC, x[NC];
+    uint lane = gl_LocalInvocationID.x % ROWS, part = gl_LocalInvocationID.x / ROWS, token = gl_WorkGroupID.y * NC, x[NC];
     float sum[NR][NC];
     // (places past the last token repeat it and are not written: with `add` it would count twice)
     EACH(t) { x[t] = min(token + t, p.tokens - 1u) * p.blocks; EVERY(r) sum[r][t] = 0.0; }
     uint base[NR];
 #if BITS == 4
     EVERY(r) base[r] = (gl_WorkGroupID.x * NR + r) * p.blocks * 9u * ROWS + lane;
-    for (uint b = 0u; b < p.blocks; b++) {
+    for (uint b = part; b < p.blocks; b += uint(PARTS)) {
         uvec4 head[NR];
         vec2 dm[NR];
         EVERY(r) { head[r] = W[base[r] + b * 9u * ROWS]; dm[r] = unpackHalf2x16(head[r].x); }
@@ -67,7 +73,7 @@ void main() {
 #else
     uint stride = p.blocks * 13u + (p.blocks + 7u) / 8u;
     EVERY(r) base[r] = (gl_WorkGroupID.x * NR + r) * stride * ROWS + lane;
-    for (uint b = 0u; b < p.blocks; b++) {
+    for (uint b = part; b < p.blocks; b += uint(PARTS)) {
         float d[NR];
         ivec4 scales[NR];
         EVERY(r) {
@@ -90,6 +96,12 @@ void main() {
             }
         }
     }
+#endif
+#if PARTS > 1
+    red[gl_LocalInvocationID.x] = sum[0][0];
+    barrier();
+    if (part != 0u) return;
+    [[unroll]] for (uint i = 1u; i < uint(PARTS); i++) sum[0][0] += red[i * ROWS + lane];
 #endif
     EACH(t) EVERY(r) {
         uint at = p.first + (token + t) * p.stride + (gl_WorkGroupID.x * NR + r) * ROWS + lane;

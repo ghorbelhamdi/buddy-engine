@@ -3,6 +3,7 @@
 //   gpu_mcpm FILE check          a made-up file (tests/mcpm.py) or a real one; needs memory for every expert
 //   gpu_mcpm FILE time           GPU times of a token's experts
 //   gpu_mcpm FILE loss MIB...    < token ids, a text a line: mean loss, in so much memory for experts
+//   gpu_mcpm FILE steps          GPU time of the parts of a token's step
 //   gpu_mcpm FILE layers         < token ids: every half layer against the CPU, from the same states
 #include "../src/mcpm/layers.hpp"
 #include <random>
@@ -64,6 +65,46 @@ struct LayersProbe {
             if(routed) {e.finish(); e.apply_many(l,tokens,true);}
         }
         e.finish();
+    }
+    // GPU time of each part of a token's step (a part ends at a barrier), of all layers but the first together
+    static void parts(Layers& L,size_t length) {
+        L.length=length;
+        L.prepare(1);
+        L.experts.counts[Layers::Step::split_step]={2,uint32_t(length/128+1),1};
+        const char* names[]={"norm","q, gate, k, v","turn","scores and values","merge","out","norm","router, shared gate/up","choice, shared silu","gate/up, shared down","down"};
+        constexpr size_t n=std::size(names);
+        const auto c=L.gpu.record();
+        L.gpu.stamp(c,0);
+        L.gpu.marks=1;
+        std::vector<size_t> starts;
+        for(size_t l=0;l<L.size.layers;l++) {
+            starts.push_back(L.gpu.marks-1);
+            L.attention(c,l,0);
+            L.choose(c,l,0);
+            if(l>=L.size.first_expert_layer) {L.apply(c,l); L.gpu.barrier(c);}
+        }
+        const auto before=L.gpu.marks-1;
+        L.normed(c,L.to_output_norm,0);
+        L.times(c,L.output,0);
+        L.gpu.barrier(c);
+        const auto count=std::exchange(L.gpu.marks,0);
+        L.gpu.finish(c);
+        std::vector<double> part(n+3);
+        const int runs=20;
+        for(int r=-4;r<runs;r++) {
+            L.experts.restore();
+            L.gpu.submit({&c,1});
+            L.gpu.wait();
+            const auto t=L.gpu.milliseconds(count);
+            if(r<0) continue;
+            for(size_t l=1;l<L.size.layers;l++) for(size_t i=0;i<n;i++) part[i]+=t[starts[l]+i+1]-t[starts[l]+i];
+            part[n]+=t[starts[1]];
+            part[n+1]+=t[count-1]-t[before];
+            part[n+2]+=t[count-1];
+        }
+        printf("GPU time of a token at %zu, ms:",length);
+        for(size_t i=0;i<n;i++) printf(" %s %.2f;",names[i],part[i]/runs);
+        printf(" layer 0 %.2f; output %.2f; all %.2f\n",part[n]/runs,part[n+1]/runs,part[n+2]/runs);
     }
     static void output(Layers& L) {
         L.experts.restore();
@@ -370,6 +411,14 @@ static void layers(const Weights& w) {
         }
     }
 }
+static void steps(const Weights& w) {
+    Device gpu;
+    Arena arena(gpu,w,SIZE_MAX,8);
+    arena.fill();
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    for(size_t n:{50,1000,4000,8000}) LayersProbe::parts(L,n);
+}
 static void loss(const Weights& w,std::span<char*> budgets) {
     const auto all=texts();
     Device gpu;
@@ -419,13 +468,14 @@ static void loss(const Weights& w,std::span<char*> budgets) {
 }
 int main(int argc,char** argv) try {
     setvbuf(stdout,nullptr,_IOLBF,0);
-    require(argc>=3,"usage: gpu_mcpm FILE check|time|layers|loss MIB...");
+    require(argc>=3,"usage: gpu_mcpm FILE check|time|steps|layers|loss MIB...");
     const Model m(std::vector<const char*>{argv[1]});
     const Weights w(m);
     const View what=argv[2];
     if(what=="check") check(w);
     else if(what=="time") time(w);
     else if(what=="layers") layers(w);
+    else if(what=="steps") steps(w);
     else if(what=="loss" && argc>3) loss(w,{argv+3,size_t(argc-3)});
     else throw std::runtime_error("unknown test");
 } catch(const std::exception& e) {
