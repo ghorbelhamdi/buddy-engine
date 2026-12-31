@@ -366,6 +366,16 @@ def chats(path):
     text='<function name="f"><param name="b">True</param><param name="l">[\'a\', "b\'s", None]</param><param name="s">True</param></function>'
     got,=ask(path,[{'calls':text,'functions':functions}])
     assert json.loads(got[0]['function']['arguments'])=={'b':True,'l':['a',"b's",None],'s':'True'},got
+    # the tools in front of a chat's own details, so that other chats share them; without such details, last
+    os.environ['BUDDY_SYSTEM_CACHE_CUT']="\nToday's date: \n/chats/"
+    try:
+        for text,want in (("A\nB\n  in /w/chats/7 now\nToday's date: x\nC","A\nB\n\n"+tools+"\n\n  in /w/chats/7 now\nToday's date: x\nC"),
+                          ('A\n\nB','A\n\nB\n\n'+tools),('/chats/ first','/chats/ first\n\n'+tools),
+                          ('A<tool_def_sep>\nin /chats/7','A'+tools+'\nin /chats/7')):
+            got,=ask(path,[{'request':{'messages':[system(text),user],'tools':[tool],'reasoning_effort':'high'}}])
+            assert got['prefix']==turn(want),(got['prefix'],turn(want))
+    finally:
+        del os.environ['BUDDY_SYSTEM_CACHE_CUT']
     print(sp.run([probe,path,'check'],check=True,capture_output=True,text=True).stdout,end='')
 
 def server():

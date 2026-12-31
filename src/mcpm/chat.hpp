@@ -1,8 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../chat.hpp"
+#include <cstdlib>
 
 namespace buddy {
+// Where the line begins that holds the first of BUDDY_SYSTEM_CACHE_CUT's texts (one a line; as service::marker_cut finds it).
+inline size_t own_details(View text) {
+    const char* markers=std::getenv("BUDDY_SYSTEM_CACHE_CUT");
+    auto at=View::npos;
+    for(View rest=markers?markers:"";!rest.empty();) {
+        const auto end=rest.find('\n');
+        const View marker=rest.substr(0,end);
+        rest=end==View::npos?View{}:rest.substr(end+1);
+        if(!marker.empty()) at=std::min(at,text.find(marker));
+    }
+    if(at==View::npos || at==0) return View::npos;
+    const auto line=text.rfind('\n',at-1);
+    return line==View::npos?View::npos:line+1;
+}
 // MiniCPM5's chat format, the text its own template gives. Two things the template leaves to its caller are done here:
 // "developer" is a system message, and tool results are put in the order of the calls when all their ids are known,
 // because the text holds neither ids nor names. Arguments arrive as text (see Call): a string as it is, the rest as JSON.
@@ -22,7 +37,17 @@ inline Prompt Chat::minicpm5(const Shard& shard,bool prefix_only,AssistantEnd* e
         };
         constexpr View place="<tool_def_sep>";   // where a system message wants them
         View text=titled?View(messages[0].content):View{};
-        if(text.find(place)==View::npos) {
+        // Without it they come last, and then no other chat could go on from a saved state of them when a chat's own details
+        // stand before them: so they go in front of the line where those begin (BUDDY_SYSTEM_CACHE_CUT), as a system
+        // message with the mark there would have it.
+        const auto own=text.find(place)==View::npos?own_details(text):View::npos;
+        if(own!=View::npos) {
+            out.add(text.substr(0,own));
+            out+="\n";
+            tools();
+            out+="\n\n";
+            out.add(text.substr(own));
+        } else if(text.find(place)==View::npos) {
             out.add(text);
             if(titled) out+="\n\n";
             tools();
