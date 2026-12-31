@@ -3,6 +3,7 @@
 #include "device.hpp"
 #include "model.hpp"
 #include "../cache.hpp"
+#include "../workers.hpp"
 
 namespace buddy::mcpm {
 // An expert's matrix as the kernels read it (shaders/m_q3.glsl): the numbers of the file's three-bit rows, not one changed,
@@ -107,6 +108,7 @@ private:
         Slot::fill(bounce+before,j.to,j.down);
     }
     void reader() {
+        prefer_fast_cores();
         struct alignas(4096) Page {uint8_t bytes[4096];};
         std::vector<Page> bounce(Slot::bytes/4096+2);
         for(;;) {
@@ -187,6 +189,8 @@ public:
     double seconds=0;                        // and the time that took
     const size_t least,all;                  // room in bytes: for the smallest arena that works, for every expert
 
+    // The least memory that writing works with: 48 places a layer.
+    static size_t smallest(const Sizes& s) {return (s.layers-s.first_expert_layer)*(std::min<size_t>(48,s.experts)+group-1)/group*group_bytes;}
     // least_places: what a layer keeps at all costs, more than one step needs of it.
     Arena(Device& g,const Weights& w,size_t bytes,size_t threads,size_t least_places=48)
         :gpu(g),weights(w),first(w.sizes.first_expert_layer),experts(w.sizes.experts),layers(w.sizes.layers-first),

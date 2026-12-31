@@ -7,7 +7,7 @@
 #include "mtp.hpp"
 #ifdef BUDDY_VULKAN
 #include "gpu_layers.hpp"
-#include "mcpm/experts.hpp"
+#include "mcpm/runner.hpp"
 #endif
 #include "prefix.hpp"
 #include "mcpm/reference.hpp"
@@ -83,6 +83,51 @@ static void run_slowly(const Model& m,const mcpm::Weights& weights,View cmd,std:
         ids={id};
     }
 }
+#ifdef BUDDY_VULKAN
+// MiniCPM5 on the GPU. The experts take the memory between least and most that is free beside the rest of the engine and
+// what other apps need; least alone is taken as it is.
+static std::unique_ptr<mcpm::Runner> open_runner(const mcpm::Weights& weights,size_t least,size_t most,size_t readers) {
+    const auto start=std::chrono::steady_clock::now();
+    if(most>least) {
+        const size_t beside=mcpm::Runner::beside+(size_t(1600)<<20),free=memory_available();
+        least=std::clamp(free>beside?free-beside:0,least,most);
+        std::cerr<<"expert memory: "<<(least>>20)<<" MiB ("<<(free>>20)<<" MiB of memory available)\n";
+    }
+    auto runner=std::make_unique<mcpm::Runner>(weights,least,readers);
+    auto& a=runner->memory();
+    std::cerr<<"MiniCPM5 on "<<runner->device()<<": "<<a.room(weights.sizes.first_expert_layer)<<" of "<<weights.sizes.experts<<" experts a layer, "
+             <<(a.bytes()>>20)<<" MiB, ready in "<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<" s\n";
+    return runner;
+}
+static void run_mcpm(const Model& m,mcpm::Runner& runner,View cmd,std::span<char*> args,bool timings) {
+    auto write=[](std::span<const float> scores) {
+        std::cout.write(reinterpret_cast<const char*>(scores.data()),std::streamsize(scores.size_bytes())).flush();
+    };
+    if(cmd!="generate") {   // (batch too reads one by one here: every token's scores are wanted)
+        for(auto arg:args) {const uint32_t id=number(arg); write(runner.read({&id,1}));}
+        return;
+    }
+    require(args.size()==2,"generate MAX_TOKENS TEXT");
+    Tokenizer tok(m.main);
+    const auto ids=tok.encode(args[1],true);
+    const uint32_t limit=number(args[0]);
+    require(limit && !ids.empty() && ids.size()+limit<=mcpm::Runner::context,"prompt and generation exceed the context");
+    using Clock=std::chrono::steady_clock;
+    auto since=[](Clock::time_point t) {return std::chrono::duration<double>(Clock::now()-t).count();};
+    auto start=Clock::now();
+    auto next=mcpm::best(runner.read(ids));
+    if(timings) std::cerr<<"prompt_tokens="<<ids.size()<<" seconds="<<since(start)<<" prompt_tps="<<double(ids.size())/since(start)<<'\n';
+    start=Clock::now();
+    uint32_t n=0;
+    while(!tok.ends_answer(next)) {
+        std::cout<<tok.piece(next)<<std::flush;
+        if(++n==limit) break;
+        next=mcpm::best(runner.read({&next,1}));
+    }
+    if(timings) std::cerr<<"decode_steps="<<n<<" seconds="<<since(start)<<" decode_tps="<<n/since(start)<<" halts="<<runner.routed().halts
+                         <<" experts_read="<<runner.memory().misses<<" free_mib="<<(memory_available()>>20)<<'\n';
+}
+#endif
 int main(int argc, char** argv) try {
 #ifdef __ANDROID__
     if(argc && argv[0][0]=='/') prefix::executable=argv[0];
@@ -144,14 +189,25 @@ int main(int argc, char** argv) try {
     bool saving=cmd=="save-prefix", serving=cmd=="serve";
     if(m.kind==Family::minicpm5) {
         mcpm::Weights weights(m);
-        if(cmd=="generate" || cmd=="forward" || cmd=="batch") {
+        const bool runs=cmd=="generate" || cmd=="forward" || cmd=="batch";
+        if(gpu_layers && runs) {
+#ifdef BUDDY_VULKAN
+            require(budget && !round && !saved,"MiniCPM5 on the GPU needs --cache-mib");
+            const auto runner=open_runner(weights,budget,budget_max,readers);
+            run_mcpm(m,*runner,cmd,{argv+4,size_t(argc-4)},timings);
+            return 0;
+#else
+            throw std::runtime_error("--gpu-layers needs a VULKAN=1 build");
+#endif
+        }
+        if(runs) {
             require(bool(budget)==gpu_experts && !budget_max && !use_npu && !gguf_dot::enabled && !adaptive && !vulkan && !gpu_layers && !gpu_output && !mtp && !saved,
-                    "MiniCPM5 runs slowly in this version, on the CPU: no options but --timings, --round-inputs, and --gpu-experts with --cache-mib and --readers");
+                    "MiniCPM5 needs --gpu-layers and --cache-mib; for checks it runs slowly on the CPU, with --timings, --round-inputs, or --gpu-experts with --cache-mib and --readers");
             run_slowly(m,weights,cmd,{argv+4,size_t(argc-4)},round,timings,budget,readers);
             return 0;
         }
         require(cmd=="inspect" || cmd=="encode" || cmd=="render" || cmd=="render-prefix" || cmd=="row",
-                "MiniCPM5 can only be checked, slowly, in this version: generate, forward, batch");
+                "unknown command for MiniCPM5");
     }
     require(!round,"--round-inputs is for MiniCPM5");
     require(!(mtp || saved) || cmd=="generate" || saving || serving,"prefix and draft options require generate, save-prefix or serve");

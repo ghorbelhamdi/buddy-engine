@@ -194,11 +194,13 @@ private:
             choose(c,l,tokens);
             if(l<size.first_expert_layer) continue;
             experts.finish();
+            if(poll) poll();
             experts.apply_many(l,tokens,true);
         }
         experts.finish();
     }
 public:
+    std::function<void()> poll;              // between the layers of many tokens; it may throw, and nothing was read
     size_t length=0;                         // tokens whose keys and values are there
     const size_t context;                    // most of them
 
@@ -296,6 +298,11 @@ public:
     size_t weight_bytes=0;
 
     static size_t piece_bytes(const Sizes& s) {return 2*s.layers*grown*key_bytes;}
+    // What hold() would take now for so many.
+    size_t growth(size_t tokens) const {
+        const size_t want=(tokens+grown-1)/grown;
+        return want>pieces.size()?(want-pieces.size())*piece_bytes(size):0;
+    }
     // Memory for the keys and values of so many tokens, no less and hardly more.
     void hold(size_t tokens) {
         require(tokens<=context,"the text is longer than the context");
