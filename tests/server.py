@@ -195,6 +195,24 @@ def contract():
         for bad in (tool[:-2],tool.replace('tap','unknown'),tool.replace('64','false'),
                     tool.replace('element','other'),tool+'junk',tool.replace('element','label')):
             assert choice(request(chat(bad,**opts)))['message']=={'role':'assistant','content':bad}
+        # values as Python writes them, and properties of more than one type
+        kinds={'type':'function','function':{'name':'set','parameters':{'type':'object','properties':{
+            'on':{'type':'boolean'},'tags':{'type':'array'},'more':{'type':'object'},'note':{'type':['string','null']},'n':{'type':'integer'}}}}}
+        one=lambda key,value: f'<tool_call>\n<function=set>\n<parameter={key}>\n{value}\n</parameter>\n</function>\n</tool_call>'
+        for key,value,want in (
+            ('on','True',True),('on','False',False),('on','true',True),('n','-3',-3),
+            ('tags',"['home', 'food']",['home','food']),('tags','["a", \'b\']',['a','b']),('tags','[]',[]),
+            ('tags',r"""["it's", 'say "hi"', 'don\'t', 'True, None', 'a\\b\n\xe9\u00fc', None, 1e5, -2]""",
+             ["it's",'say "hi"',"don't",'True, None','a\\b\néü',None,1e5,-2]),
+            ('more',"{'a': {'b': [True, 1.5]}, 'ü 😀': None}",{'a':{'b':[True,1.5]},'ü 😀':None}),
+            ('note','None',None),('note','null',None),('note','True',"True"),('note',"it's None","it's None")):
+            m=choice(request(chat(one(key,value),tools=[kinds])))['message']
+            assert 'tool_calls' in m,(key,value)
+            got=json.loads(m['tool_calls'][0]['function']['arguments'])
+            assert got=={key:want} and type(got[key]) is type(want),(key,value,got)
+        for key,value in (('on','Yes'),('on','TrueFalse'),('on','None'),('on',"'True'"),('tags',"['a"),('tags',"['a' 'b']"),
+                          ('tags','[Truest]'),('tags','(1, 2)'),('more',"{'a'}"),('n','True'),('n',"'3'")):
+            assert choice(request(chat(one(key,value),tools=[kinds])))['message']=={'role':'assistant','content':one(key,value)},(key,value)
         truncated=choice(request(chat(tool,max_completion_tokens=len(tool),**opts)))
         assert truncated['finish_reason']=='length' and 'tool_calls' not in truncated['message']
         assert 'tool_calls' not in choice(request(chat(tool,tool_choice='none',**opts)))['message']

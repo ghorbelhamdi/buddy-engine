@@ -361,6 +361,11 @@ def chats(path):
         got,=ask(path,[{'request':body}])
         assert got['text']==want,(got['text'],want)
         assert got['prefix']==prefix,(got['prefix'],prefix)
+    # values as Python writes them (the model does)
+    functions={'f':{'properties':{'b':{'type':'boolean'},'l':{'type':'array'},'s':{'type':'string'}}}}
+    text='<function name="f"><param name="b">True</param><param name="l">[\'a\', "b\'s", None]</param><param name="s">True</param></function>'
+    got,=ask(path,[{'calls':text,'functions':functions}])
+    assert json.loads(got[0]['function']['arguments'])=={'b':True,'l':['a',"b's",None],'s':'True'},got
     print(sp.run([probe,path,'check'],check=True,capture_output=True,text=True).stdout,end='')
 
 def server():

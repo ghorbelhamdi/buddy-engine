@@ -152,21 +152,79 @@ struct Request {
     }
 };
 
-// The text of an argument as its property's type. Nothing when it does not fit.
-inline std::optional<Json> argument(const Json& schema,View raw) {
-    if(schema.contains("type") && !schema.at("type").is_string()) return std::nullopt;
-    auto type=schema.value("type","string");
-    Json v;
-    if(type=="string") v=std::string(raw);
-    else {
-        try {v=parse(raw);} catch(const std::exception&) {return std::nullopt;}
-        if(!((type=="integer" && v.is_number_integer()) ||
-            (type=="number" && v.is_number()) || (type=="boolean" && v.is_boolean()) ||
-            (type=="array" && v.is_array()) || (type=="object" && v.is_object()))) return std::nullopt;
+// A value written the way Python shows it, as JSON text: True, False, None and strings in single quotes. Models write
+// these in calls although the prompt asks for JSON. What is neither comes out in a form that parse refuses.
+inline std::string from_python(View s) {
+    auto word=[](char c) {return std::isalnum(static_cast<unsigned char>(c)) || c=='_';};
+    std::string out;
+    for(size_t i=0;i<s.size();) {
+        if(s[i]=='\'' || s[i]=='"') {
+            const char quote=s[i++];
+            out+='"';
+            while(i<s.size() && s[i]!=quote) {
+                if(s[i]=='\\' && i+1<s.size()) {
+                    const char c=s[i+1];
+                    if(c=='\'') out+=c;
+                    else if(c=='x') out+="\\u00";
+                    else (out+='\\')+=c;
+                    i+=2;
+                }
+                else {
+                    if(s[i]=='"') out+='\\';
+                    out+=s[i++];
+                }
+            }
+            if(i==s.size()) return {};
+            out+='"';
+            i++;
+        }
+        else if(word(s[i])) {
+            const size_t from=i;
+            while(i<s.size() && word(s[i])) i++;
+            const auto w=s.substr(from,i-from);
+            out+=w=="True"?"true":w=="False"?"false":w=="None"?"null":w;
+        }
+        else out+=s[i++];
     }
+    return out;
+}
+inline bool fits(const Json& v,View type) {
+    return type=="integer"?v.is_number_integer():type=="number"?v.is_number():type=="boolean"?v.is_boolean():
+           type=="array"?v.is_array():type=="object"?v.is_object():type=="null" && v.is_null();
+}
+// The text of an argument as its property's type, or as one of its types. Nothing when it does not fit.
+inline std::optional<Json> argument(const Json& schema,View raw) {
+    std::vector<std::string> types{"string"};
+    if(schema.contains("type")) {
+        auto& t=schema.at("type");
+        if(t.is_string()) types={t.get<std::string>()};
+        else {
+            if(!t.is_array()) return std::nullopt;
+            types.clear();
+            for(auto& one:t) {
+                if(!one.is_string()) return std::nullopt;
+                types.push_back(one.get<std::string>());
+            }
+        }
+    }
+    auto read=[&](View text)->std::optional<Json> {
+        try {
+            auto v=parse(text);
+            for(auto& type:types) if(fits(v,type)) return v;
+        } catch(const std::exception&) {}
+        return std::nullopt;
+    };
+    std::optional<Json> v;
+    const bool text=std::ranges::find(types,"string")!=types.end();
+    if(!text || types.size()>1) {
+        v=read(raw);
+        if(!v) v=read(from_python(raw));
+    }
+    if(!v && text) v=Json(std::string(raw));
+    if(!v) return std::nullopt;
     if(schema.contains("enum")) {
         auto& values=schema.at("enum");
-        if(std::find(values.begin(),values.end(),v)==values.end()) return std::nullopt;
+        if(std::find(values.begin(),values.end(),*v)==values.end()) return std::nullopt;
     }
     return v;
 }
