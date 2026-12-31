@@ -8,7 +8,8 @@ using namespace buddy;
 using namespace buddy::service;
 
 int main(int argc,char** argv) try {
-    if(argc==2) {check_turn(argv[1]); return 0;}
+    const auto model=argc==2 && View(argv[1])=="--minicpm5"?Family::minicpm5:Family::qwen4;
+    if(argc==2 && model==Family::qwen4) {check_turn(argv[1]); return 0;}
     if(argc==3) {
         Model model(argv[1],argv[2]);
         std::string body;
@@ -34,5 +35,5 @@ int main(int argc,char** argv) try {
             for(;i<text.size() && i<limit;i++) if(!emit(View(text).substr(i,1))) return false;
             return i<limit;
         }};
-    });
+    },{},model);
 } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

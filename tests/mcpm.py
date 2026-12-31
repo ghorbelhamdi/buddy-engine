@@ -1,0 +1,279 @@
+"""MiniCPM5 files without running the model: a tiny made-up file for formats, tokenizer, chat and calls.
+With --real FILE...: the tokens of tests/mcpm_cases.json (made with the reference tokenizer) in real files."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+from struct import pack, unpack
+import subprocess as sp
+import tempfile
+
+build=Path(__file__).resolve().parents[1]/'build'
+probe,engine=build/'mcpm',build/'buddy-engine'
+rng=random.Random(3)
+
+def string(s):
+    b=s.encode()
+    return pack('<Q',len(b))+b
+def numbers(v): return pack('<IIQ',9,4,len(v))+pack(f'<{len(v)}I',*v)
+def strings(v): return pack('<IIQ',9,8,len(v))+b''.join(map(string,v))
+
+def ask(path,jobs,ok=True):
+    r=sp.run([probe,path],input=''.join(json.dumps(j)+'\n' for j in jobs).encode(),capture_output=True)
+    if not ok:
+        assert r.returncode==1 and r.stderr.startswith(b'mcpm: '),(r.returncode,r.stderr)
+        return r.stderr.decode()
+    assert r.returncode==0,r.stderr
+    return [json.loads(line) for line in r.stdout.splitlines()]
+
+def nibbles(codes): return bytes(codes[i]|codes[i+16]<<4 for i in range(16))
+def block(kind):
+    """One block of random codes: its bytes, and the weights they stand for."""
+    d=rng.choice([.5,-.0625,.001953125,3.])
+    pick=lambda n,k: [rng.randrange(k) for _ in range(n)]
+    if kind=='Q4_0':
+        c=pick(32,16)
+        return pack('<e',d)+nibbles(c),[d*(x-8) for x in c]
+    if kind=='Q4_1':
+        c,m=pick(32,16),rng.choice([-.75,.125])
+        return pack('<ee',d,m)+nibbles(c),[d*x+m for x in c]
+    if kind=='Q5_0':
+        c=pick(32,32)
+        return pack('<eI',d,sum((x>>4)<<i for i,x in enumerate(c)))+nibbles([x&15 for x in c]),[d*(x-16) for x in c]
+    if kind=='Q3_K':
+        c,s=pick(256,8),pick(16,64)
+        out=bytearray(110)
+        for i,x in enumerate(c):
+            out[i%32]|=(x>>2)<<(i//32)
+            out[32+i//128*32+i%32]|=(x&3)<<(2*(i%128//32))
+        for g,x in enumerate(s):
+            out[96+g%8]|=(x&15)<<(4 if g>=8 else 0)
+            out[104+g%4]|=(x>>4)<<(2*(g//4))
+        out[108:]=pack('<e',d)
+        return bytes(out),[d*(s[i//16]-32)*(x-4) for i,x in enumerate(c)]
+    c,s=pick(256,64),[rng.randrange(-128,128) for _ in range(16)]
+    out=bytearray(210)
+    for i,x in enumerate(c):
+        half,part,byte=i//128,i%128//32,i%32
+        out[64*half+32*(part%2)+byte]|=(x&15)<<(4 if part>=2 else 0)
+        out[128+32*half+byte]|=(x>>4)<<(2*part)
+    out[192:208]=pack('<16b',*s)
+    out[208:]=pack('<e',d)
+    return bytes(out),[d*s[i//16]*(x-32) for i,x in enumerate(c)]
+TYPES={'F32':(0,1),'Q4_0':(2,32),'Q4_1':(3,32),'Q5_0':(6,32),'Q3_K':(11,256),'Q6_K':(14,256)}
+def matrix(kind,count):
+    if kind=='F32':
+        w=[rng.gauss(0,1) for _ in range(count)]
+        return pack(f'<{count}f',*w),list(unpack(f'<{count}f',pack(f'<{count}f',*w)))
+    parts=[block(kind) for _ in range(count//TYPES[kind][1])]
+    return b''.join(p[0] for p in parts),sum((p[1] for p in parts),[])
+
+W,HID,E,HEADS,HEAD=256,256,3,4,8
+TEMPLATE=r'''{{- bos_token }}{%- if tools %}{{- "# Tools\n\nYou are provided with some:\n<tools>" }}x{{- '\n</tools>\n\nTool usage guidelines:\n- <function name="f"><param name="p">v</param></function>' }}'''
+TOOLS='# Tools\n\nYou are provided with some:\n<tools>\n%s\n</tools>\n\nTool usage guidelines:\n- <function name="f"><param name="p">v</param></function>'
+indirect=iter(range(256,512))
+byte=[chr(i if 33<=i<=126 or 161<=i<=172 or i>=174 else next(indirect)) for i in range(256)]
+spell=lambda s: ''.join(byte[b] for b in s.encode())
+MERGES=['1 1','11 1','111 1','a b',byte[32]+' '+byte[32],byte[32]+' a','a '+byte[0xcc],byte[10]+' '+byte[10],"' s"]
+FIRST=['<s>','</s>','<think>','</think>','<function','</function>','<param','</param>','<tools>','</tools>','<tool_response>','</tool_response>']
+VOCAB=FIRST+byte+[m.replace(' ','') for m in MERGES]+['<|im_start|>','<|im_end|>','/think','/no_think']
+KINDS=[3 if t in FIRST or i>=len(VOCAB)-4 else 1 for i,t in enumerate(VOCAB)]
+KINDS[2]=KINDS[3]=4
+
+def file(path,packed=False,meta={},tensors={},layout=None):
+    """A model of two layers. The changes replace entries, None takes one out. Returns the weights of every tensor and expert."""
+    inner,weights=HEADS*HEAD,{}
+    t={}
+    def add(name,kind,*dims):
+        n=1
+        for d in dims: n*=d
+        data,weights[name]=matrix(kind,n)
+        t[name]=(dims,TYPES[kind][0],data)
+    add('token_embd.weight','Q4_0',W,len(VOCAB)); add('output_norm.weight','F32',W); add('output.weight','Q6_K',W,len(VOCAB))
+    for l in range(2):
+        b=f'blk.{l}.'
+        for n in ('attn_norm','ffn_norm'): add(b+n+'.weight','F32',W)
+        add(b+'attn_q.weight','Q6_K',W,inner); add(b+'attn_gate.weight','Q4_0',W,inner)
+        add(b+'attn_k.weight','Q5_0',W,HEAD); add(b+'attn_v.weight','Q3_K',W,HEAD); add(b+'attn_output.weight','Q4_1',inner,W)
+        end,hid=('_shexp.weight',HID) if l else ('.weight',512)
+        add(b+'ffn_gate'+end,'Q5_0',W,hid); add(b+'ffn_up'+end,'Q4_0',W,hid); add(b+'ffn_down'+end,'Q4_1',hid,W)
+    add('blk.1.ffn_gate_inp.weight','F32',W,E); add('blk.1.exp_probs_b.bias','F32',E)
+    m={'general.architecture':(8,string('minicpm5_moe')),'tokenizer.chat_template':(8,string(TEMPLATE)),
+       'tokenizer.ggml.pre':(8,string('minicpm5')),'tokenizer.ggml.tokens':(9,strings(VOCAB)[4:]),
+       'tokenizer.ggml.merges':(9,strings(MERGES)[4:]),'tokenizer.ggml.token_type':(9,numbers(KINDS)[4:]),
+       'tokenizer.ggml.eos_token_id':(4,pack('<I',1))}
+    for k,v in {'block_count':2,'embedding_length':W,'attention.head_count':HEADS,'attention.head_count_kv':1,'attention.key_length':HEAD,
+                'attention.value_length':HEAD,'rope.dimension_count':HEAD,'feed_forward_length':512,'leading_dense_block_count':1,
+                'expert_count':E,'expert_used_count':2,'expert_feed_forward_length':HID,'expert_shared_count':1,'context_length':4096}.items():
+        m['minicpm5_moe.'+k]=(4,pack('<I',v))
+    for k,v in {'attention.layer_norm_rms_epsilon':1e-6,'rope.freq_base':5e6,'expert_weights_scale':3.66}.items():
+        m['minicpm5_moe.'+k]=(6,pack('<f',v))
+    m['minicpm5_moe.expert_weights_norm']=(7,b'\1')
+    if packed:
+        size=HID*W//256*110
+        stride=-(-3*size//4096)*4096
+        data=bytearray(stride*E)
+        for e in range(E):
+            for p,at in enumerate((0,size,2*size)):
+                data[e*stride+at:e*stride+at+size],weights[e,p]=matrix('Q3_K',W*HID)
+        t['blk.1.moe_exps_packed.weight']=((stride,1,1,E),24,bytes(data))
+        lay={'layout':'expert_major_packed','alignment':4096,'layers':[{'layer':1,'n_expert':E,'n_expert_used':2,'n_ff_exp':HID,'groups':[
+            {'expert_begin':0,'expert_count':E,'expert_stride':stride,'tensor_name':'blk.1.moe_exps_packed.weight','tensors':[
+             {'tensor_family':f'ffn_{p}_exps','offset_in_expert':i*size,'bytes_per_expert':size,'type':'Q3_K','ne':[W,HID]}
+             for i,p in enumerate(('gate','up','down'))]}]}]}
+        if layout: layout(lay['layers'][0]['groups'][0])
+        m['les.moe.layout']=(8,string(json.dumps(lay)))
+        m['les.moe.requires']=(9,strings(['moe.expert_major_packed_v1'])[4:])
+    else:
+        for p,(n,kind) in enumerate((('gate','Q4_0'),('up','Q4_0'),('down','Q4_1'))):
+            add(f'blk.1.ffn_{n}_exps.weight',kind,W,HID,E)
+            w=weights[f'blk.1.ffn_{n}_exps.weight']
+            for e in range(E): weights[e,p]=w[e*W*HID:(e+1)*W*HID]
+    for d,changes in ((m,meta),(t,tensors)):
+        for k,v in changes.items():
+            if v is None: del d[k]
+            else: d[k]=v
+    head=pack('<4sIQQ',b'GGUF',3,len(t),len(m))+b''.join(string(k)+pack('<I',ty)+v for k,(ty,v) in m.items())
+    data=b''
+    for n,(dims,ty,content) in t.items():
+        head+=string(n)+pack('<I',len(dims))+pack(f'<{len(dims)}Q',*dims)+pack('<IQ',ty,len(data))
+        data+=content+bytes(-len(content)%32)
+    path.write_bytes(head+bytes(-len(head)%32)+data)
+    return weights
+
+def files(root):
+    good,bad=root/'good',root/'bad'
+    for packed in (False,True):
+        weights=file(good,packed)
+        jobs,want=[],[]
+        for name,w in weights.items():
+            if isinstance(name,str):
+                columns=32 if 'attn_output' in name else 3 if name.endswith('bias') else 512 if name=='blk.0.ffn_down.weight' else W
+                for r in {0,len(w)//columns-1}: jobs.append({'row':[name,r]}); want.append(w[r*columns:(r+1)*columns])
+            else:
+                for r in (0,77,HID-1): jobs.append({'expert':[1,*name,r]}); want.append(w[r*W:(r+1)*W])
+        got=ask(good,jobs)
+        for j,w,g in zip(jobs,want,got,strict=True):
+            assert list(unpack(f'>{len(w)}f',bytes.fromhex(g['row'])))==list(unpack(f'<{len(w)}f',pack(f'<{len(w)}f',*w))),j
+        assert ('blk.1.moe_exps_packed.weight' in sp.check_output([engine,'--shards','1',good,'inspect'],text=True))==packed
+        ask(good,[{'expert':[1,E,0,0]}],ok=False)
+        ask(good,[{'expert':[0,0,0,0]}],ok=False)
+    u32=lambda v: (4,pack('<I',v))
+    key='minicpm5_moe.'
+    for change in (dict(tensors={'blk.1.exp_probs_b.bias':None}),dict(tensors={'blk.0.attn_q_norm.weight':((W,),0,bytes(4*W))}),
+                   dict(tensors={'output_norm.weight':((W//2,),0,bytes(2*W))}),dict(tensors={'blk.1.ffn_up_exps.weight':None}),
+                   dict(meta={key+'expert_gating_func':u32(1)}),dict(meta={key+'rope.scaling.type':(8,string('yarn'))}),
+                   dict(meta={key+'expert_used_count':u32(E+1)}),dict(meta={key+'attention.value_length':u32(4)}),
+                   dict(meta={key+'block_count':u32(3)}),dict(meta={key+'block_count':None}),dict(meta={key+'expert_weights_norm':(7,b'\0')}),
+                   dict(meta={'tokenizer.ggml.pre':(8,string('qwen4'))}),dict(meta={'general.architecture':(8,string('minicpm5'))}),
+                   dict(packed=True,meta={'les.moe.requires':(9,strings(['other'])[4:])}),dict(packed=True,meta={'les.moe.layout':None}),
+                   dict(packed=True,layout=lambda g: g['tensors'].pop()),dict(packed=True,layout=lambda g: g.update(expert_stride=4096)),
+                   dict(packed=True,layout=lambda g: g['tensors'][1].update(offset_in_expert=0)),
+                   dict(packed=True,layout=lambda g: g['tensors'][2].update(offset_in_expert=1<<40)),
+                   dict(packed=True,layout=lambda g: g['tensors'][0].update(type='Q4_0')),
+                   dict(packed=True,layout=lambda g: g.update(expert_count=E-1))):
+        file(bad,**change)
+        ask(bad,[],ok=False)
+    file(good,meta={key+'expert_gating_func':u32(2)},tensors={'blk.1.ffn_gate_inp_pred.weight':((W,E),0,bytes(4*W*E))})
+    ask(good,[])
+    file(good)
+    r=sp.run([engine,'--cache-mib','64','--shards','1',good,'serve','0'],capture_output=True)
+    assert r.returncode==1 and b'does not run in this version' in r.stderr
+    r=sp.run([engine,'--overlay',good,'--shards','1',good,'inspect'],capture_output=True)
+    assert r.returncode==1 and b'overlays are for Qwen4' in r.stderr
+    return good
+
+def tokens(path):
+    ids={t:i for i,t in enumerate(VOCAB)}
+    S=lambda *parts: [ids[p] if p in FIRST+VOCAB[-4:] else ids[spell(p)] for p in parts]
+    for text,markers,want in (
+        ('1111111 11',False,S('111','111','1',' ','11')),          # threes from the left, though 1111 is a word
+        ('  1  a  ',False,S('  ','1',' ',' a','  ')),               # a space joins the word after it, not a number
+        ('a1111b',False,S('a','111','1','b')),
+        ("'s 'S",False,S("'s",' ',"'",'S')),
+        ('\n\n1\n',False,S('\n\n','1','\n')),
+        ('</think>/think/thinking/no_think',True,S('</think>','/think','/think','i','n','g','/no_think')),
+        ('/think<s>',False,S(*'/think<s>')),('',True,[])):
+        assert ask(path,[{'encode':text,'markers':markers}])==[want],text
+    # a mark is no part of the word before it: a and the mark's first byte do not merge
+    assert ask(path,[{'encode':'a\u0301','markers':False}])==[[ids['a'],ids[byte[0xcc]],ids[byte[0x81]]]]
+    assert sp.check_output([engine,'--shards','1',path,'encode','1<s>11'],text=True).split()==[str(ids['<s>']),str(ids['11'])]
+
+def chats(path):
+    tool={'type':'function','function':{'name':'f','parameters':{'type':'object','properties':{'p':{'type':'string'}}}}}
+    line='{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}}}'
+    user={'role':'user','content':'Hi\n'}
+    said='<s><|im_start|>user\nHi\n<|im_end|>\n<|im_start|>assistant\n<think>\n'
+    call=lambda i,**a: {'id':i,'type':'function','function':{'name':'f','arguments':json.dumps(a,ensure_ascii=False)}}
+    system=lambda s: {'role':'system','content':s}
+    turn=lambda s: '<s><|im_start|>system\n'+s+'<|im_end|>\n'
+    tools=TOOLS%line
+    for body,want,prefix in (
+        ({'messages':[user],'reasoning_effort':'off'},said+'\n</think>\n\n','<s>'),
+        ({'messages':[user],'reasoning_effort':'high'},said,'<s>'),
+        ({'messages':[{'role':'developer','content':'Be brief.'},user],'reasoning_effort':'low'},turn('Be brief.')+said[3:],turn('Be brief.')),
+        ({'messages':[user],'tools':[tool],'reasoning_effort':'high'},turn(tools)+said[3:],turn(tools)),
+        ({'messages':[system('A'),user],'tools':[tool],'reasoning_effort':'high'},turn('A\n\n'+tools)+said[3:],turn('A\n\n'+tools)),
+        ({'messages':[system('A<tool_def_sep>B'),user],'tools':[tool],'reasoning_effort':'high'},turn('A'+tools+'B')+said[3:],turn('A'+tools+'B')),
+        ({'messages':[user,{'role':'assistant','content':'\nx<think>why\n</think>\n\nSo.','tool_calls':[call('1',p='a & b',n=1.5),call('2',o={'ü':[True,None]})]},
+                      {'role':'tool','tool_call_id':'2','content':'two'},{'role':'tool','tool_call_id':'1','content':'one'},
+                      {'role':'assistant','content':'','reasoning_content':'\nhm\n','tool_calls':[call('3',p='x ]]> y\n')]},
+                      {'role':'tool','tool_call_id':'3','content':''},{'role':'assistant','content':'Done.'},user],'reasoning_effort':'high'},
+         said[:-len('<think>\n')]+'<think>\nwhy\n</think>\n\nSo.\n<function name="f"><param name="p"><![CDATA[a & b]]></param><param name="n">1.5</param></function>\n'
+         '<function name="f"><param name="o">{"ü": [true, null]}</param></function><|im_end|>\n'
+         '<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n'
+         '<|im_start|>assistant\n<think>\nhm\n</think>\n\n<function name="f"><param name="p"><![CDATA[x ]]> y\n]]></param></function><|im_end|>\n'
+         '<|im_start|>user\n<tool_response>\n\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nDone.<|im_end|>\n'+said[3:],'<s>')):
+        got,=ask(path,[{'request':body}])
+        assert got['text']==want,(got['text'],want)
+        assert got['prefix']==prefix,(got['prefix'],prefix)
+    print(sp.run([probe,path,'check'],check=True,capture_output=True,text=True).stdout,end='')
+
+def server():
+    """The HTTP path with MiniCPM5's format, one byte at a time."""
+    if not (build/'api').exists(): return
+    key=secrets.token_hex(8)
+    p=sp.Popen([build/'api','--minicpm5'],env={**os.environ,'BUDDY_ENGINE_KEY':key,'BUDDY_THINK':'0'},stderr=sp.PIPE,stdout=sp.DEVNULL)
+    try:
+        port=int(re.search(rb':(\d+)$',p.stderr.readline().strip())[1])
+        text='I look.\n<function name="f"><param name="p"><![CDATA[a<b\n]]></param></function>'
+        body={'messages':[{'role':'user','content':text}],'stream':True,'tools':[{'type':'function','function':{'name':'f','parameters':{'properties':{'p':{'type':'string'}}}}}]}
+        c=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
+        c.request('POST','/v1/chat/completions',json.dumps(body),{'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+        lines=c.getresponse().read().decode().split('\n')
+        c.close()
+        events=[json.loads(l[6:])['choices'][0] for l in lines if l.startswith('data: {')]
+        assert ''.join(e['delta'].get('content','') for e in events)=='I look.'
+        calls=[e['delta']['tool_calls'] for e in events if 'tool_calls' in e['delta']]
+        assert len(calls)==1 and json.loads(calls[0][0]['function']['arguments'])=={'p':'a<b\n'} and events[-1]['finish_reason']=='tool_calls'
+        assert ''.join(json.loads(l[7:].split(' ',1)[1]) for l in lines if l.startswith(': call '))==text[8:]
+    finally:
+        p.terminate()
+        p.wait(10)
+        p.stderr.close()
+
+def real(paths):
+    cases=json.loads((Path(__file__).parent/'mcpm_cases.json').read_text())
+    for path in paths:
+        got=ask(path,[{'encode':c['text'],'markers':True} for c in cases['texts']]+[{'request':c['request']} for c in cases['chats']])
+        n=len(cases['texts'])
+        for c,g in zip(cases['texts'],got): assert g==c['ids'],(c['name'],g,c['ids'])
+        for c,g in zip(cases['chats'],got[n:],strict=True): assert g['text']==c['text'] and g['ids']==c['ids'],(g,c)
+        sp.run([probe,path,'check'],check=True,stdout=sp.DEVNULL)
+        print(f'{Path(path).name}: {n} texts and {len(got)-n} chats have the reference\'s tokens')
+
+args=argparse.ArgumentParser()
+args.add_argument('--real',nargs='+')
+a=args.parse_args()
+if a.real: real(a.real)
+else:
+    with tempfile.TemporaryDirectory() as tmp:
+        path=files(Path(tmp))
+        tokens(path)
+        chats(path)
+    server()
+    print('MiniCPM5 files, tokenizer, chat format and calls passed.')

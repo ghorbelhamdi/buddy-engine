@@ -30,3 +30,5 @@ if [ "${SERVER:-0}" = 1 ]; then
     "${CXX:-c++}" "$@" -O1 tests/api.cpp build/http.o build/httplib.o -ldl -o build/api
     python3 tests/server.py
 fi
+"${CXX:-c++}" "$@" -O1 tests/mcpm.cpp -ldl -o build/mcpm
+python3 tests/mcpm.py
