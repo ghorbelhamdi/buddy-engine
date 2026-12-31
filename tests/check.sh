@@ -17,6 +17,7 @@ if [ "${VULKAN:-0}" = 1 ]; then
     "${CXX:-c++}" "$@" tests/vulkan_output.cpp -ldl -o build/vulkan_output
     "${CXX:-c++}" "$@" tests/prompt_inputs.cpp -ldl -o build/prompt_inputs
     "${CXX:-c++}" "$@" tests/gpu_overlay_test.cpp -ldl -o build/gpu_overlay_test
+    "${CXX:-c++}" "$@" tests/gpu_mcpm.cpp -ldl -o build/gpu_mcpm
 fi
 build/packed
 build/project_blocks

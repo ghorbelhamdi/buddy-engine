@@ -7,6 +7,7 @@
 #include "mtp.hpp"
 #ifdef BUDDY_VULKAN
 #include "gpu_layers.hpp"
+#include "mcpm/experts.hpp"
 #endif
 #include "prefix.hpp"
 #include "mcpm/reference.hpp"
@@ -35,9 +36,27 @@ static size_t memory_available() {
     while(std::getline(f,line)) if(line.starts_with("MemAvailable:")) return size_t(std::strtoull(line.c_str()+13,nullptr,10))*1024;
     return 0;
 }
-// MiniCPM5 on the CPU, for checks: its fast path is not there yet.
-static void run_slowly(const Model& m,const mcpm::Weights& weights,View cmd,std::span<char*> args,bool round,bool timings) {
+// MiniCPM5 for checks: its fast path is not there yet. Everything on the CPU, or the routed experts on the GPU, in
+// expert_memory bytes, and with the inputs rounded as they are there.
+static void run_slowly(const Model& m,const mcpm::Weights& weights,View cmd,std::span<char*> args,bool round,bool timings,
+                       size_t expert_memory,size_t readers) {
     mcpm::Reference ref(weights);
+#ifdef BUDDY_VULKAN
+    std::unique_ptr<mcpm::Device> gpu;
+    std::unique_ptr<mcpm::Arena> arena;
+    std::unique_ptr<mcpm::Experts> experts;
+    if(expert_memory) {
+        gpu=std::make_unique<mcpm::Device>();
+        arena=std::make_unique<mcpm::Arena>(*gpu,weights,expert_memory,readers);
+        experts=std::make_unique<mcpm::Experts>(*gpu,weights,*arena);
+        ref.routed=[&](size_t layer,const Batch& h) {return (*experts)(layer,h);};
+        std::cerr<<"experts on "<<gpu->name<<": "<<arena->room(weights.sizes.first_expert_layer)<<" of "<<weights.sizes.experts<<" a layer in "<<(arena->bytes()>>20)<<" MiB\n";
+        round=true;
+    }
+#else
+    (void)readers;
+    require(!expert_memory,"--gpu-experts needs a VULKAN=1 build");
+#endif
     if(round) ref.round=[](const Tensor&,Output x) {mcpm::round_inputs(x);};
     auto write=[](const Vec& scores) {
         std::cout.write(reinterpret_cast<const char*>(scores.data()),std::streamsize(scores.size()*sizeof(float))).flush();
@@ -126,9 +145,9 @@ int main(int argc, char** argv) try {
     if(m.kind==Family::minicpm5) {
         mcpm::Weights weights(m);
         if(cmd=="generate" || cmd=="forward" || cmd=="batch") {
-            require(!budget && !use_npu && !gguf_dot::enabled && !adaptive && !vulkan && !gpu_experts && !gpu_output && !mtp && !saved,
-                    "MiniCPM5 runs only on the CPU, slowly, in this version: no options but --timings and --round-inputs");
-            run_slowly(m,weights,cmd,{argv+4,size_t(argc-4)},round,timings);
+            require(bool(budget)==gpu_experts && !budget_max && !use_npu && !gguf_dot::enabled && !adaptive && !vulkan && !gpu_layers && !gpu_output && !mtp && !saved,
+                    "MiniCPM5 runs slowly in this version, on the CPU: no options but --timings, --round-inputs, and --gpu-experts with --cache-mib and --readers");
+            run_slowly(m,weights,cmd,{argv+4,size_t(argc-4)},round,timings,budget,readers);
             return 0;
         }
         require(cmd=="inspect" || cmd=="encode" || cmd=="render" || cmd=="render-prefix" || cmd=="row",

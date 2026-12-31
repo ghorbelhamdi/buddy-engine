@@ -1,4 +1,4 @@
-"""MiniCPM5: a tiny made-up file for formats, tokenizer, chat, calls and the slow pass of the CPU.
+"""MiniCPM5: a tiny made-up file for formats, tokenizer, chat, calls, the slow pass of the CPU and, on a phone, the experts on the GPU.
 With --real FILE...: the tokens of tests/mcpm_cases.json (made with the reference tokenizer) in real files."""
 import argparse
 import http.client
@@ -68,6 +68,17 @@ def block(kind):
     out[208:]=pack('<e',d)
     return bytes(out),[d*s[i//16]*(x-32) for i,x in enumerate(c)]
 TYPES={'F32':(0,1),'Q4_0':(2,32),'Q4_1':(3,32),'Q5_0':(6,32),'Q3_K':(11,256),'Q6_K':(14,256)}
+def quick(kind,count):
+    """As matrix(), for large ones: random codes with one scale, and not the weights."""
+    if kind=='F32': return b''.join(pack('<f',rng.gauss(0,1/64)) for _ in range(count)),None
+    size,at,d={'Q4_0':(18,[0],2**-6),'Q4_1':(20,[0],2**-6),'Q5_0':(22,[0],2**-7),'Q3_K':(110,[108],2**-11),'Q6_K':(210,[208],2**-16)}[kind]
+    blocks=count//TYPES[kind][1]
+    data=bytearray(rng.randbytes(size*blocks))
+    changes={at[0]:pack('<e',d)}
+    if kind=='Q4_1': changes[2]=pack('<e',-7.5*d)
+    for start,value in changes.items():
+        for i,b in enumerate(value): data[start+i::size]=bytes([b])*blocks
+    return bytes(data),None
 def matrix(kind,count):
     if kind=='F32':
         w=[rng.gauss(0,1) for _ in range(count)]
@@ -75,7 +86,7 @@ def matrix(kind,count):
     parts=[block(kind) for _ in range(count//TYPES[kind][1])]
     return b''.join(p[0] for p in parts),sum((p[1] for p in parts),[])
 
-W,HID,E,HEADS,HEAD=256,256,3,4,8
+W,HID,E,USED,HEADS,HEAD,LAYERS=256,256,3,2,4,8,2
 TEMPLATE=r'''{{- bos_token }}{%- if tools %}{{- "# Tools\n\nYou are provided with some:\n<tools>" }}x{{- '\n</tools>\n\nTool usage guidelines:\n- <function name="f"><param name="p">v</param></function>' }}'''
 TOOLS='# Tools\n\nYou are provided with some:\n<tools>\n%s\n</tools>\n\nTool usage guidelines:\n- <function name="f"><param name="p">v</param></function>'
 indirect=iter(range(256,512))
@@ -88,7 +99,7 @@ KINDS=[3 if t in FIRST or i>=len(VOCAB)-4 else 1 for i,t in enumerate(VOCAB)]
 KINDS[2]=KINDS[3]=4
 
 def file(path,packed=False,meta={},tensors={},layout=None):
-    """A model of two layers. The changes replace entries, None takes one out. Returns the weights of every tensor and expert."""
+    """A model whose first layer is dense. The changes replace entries, None takes one out. Returns the weights of every tensor and expert."""
     inner,weights=HEADS*HEAD,{}
     t={}
     def add(name,kind,*dims):
@@ -97,21 +108,21 @@ def file(path,packed=False,meta={},tensors={},layout=None):
         data,weights[name]=matrix(kind,n)
         t[name]=(dims,TYPES[kind][0],data)
     add('token_embd.weight','Q4_0',W,len(VOCAB)); add('output_norm.weight','F32',W); add('output.weight','Q6_K',W,len(VOCAB))
-    for l in range(2):
+    for l in range(LAYERS):
         b=f'blk.{l}.'
         for n in ('attn_norm','ffn_norm'): add(b+n+'.weight','F32',W)
         add(b+'attn_q.weight','Q6_K',W,inner); add(b+'attn_gate.weight','Q4_0',W,inner)
         add(b+'attn_k.weight','Q5_0',W,HEAD); add(b+'attn_v.weight','Q3_K',W,HEAD); add(b+'attn_output.weight','Q4_1',inner,W)
         end,hid=('_shexp.weight',HID) if l else ('.weight',512)
         add(b+'ffn_gate'+end,'Q5_0',W,hid); add(b+'ffn_up'+end,'Q4_0',W,hid); add(b+'ffn_down'+end,'Q4_1',hid,W)
-    add('blk.1.ffn_gate_inp.weight','F32',W,E); add('blk.1.exp_probs_b.bias','F32',E)
+    for l in range(1,LAYERS): add(f'blk.{l}.ffn_gate_inp.weight','F32',W,E); add(f'blk.{l}.exp_probs_b.bias','F32',E)
     m={'general.architecture':(8,string('minicpm5_moe')),'tokenizer.chat_template':(8,string(TEMPLATE)),
        'tokenizer.ggml.pre':(8,string('minicpm5')),'tokenizer.ggml.tokens':(9,strings(VOCAB)[4:]),
        'tokenizer.ggml.merges':(9,strings(MERGES)[4:]),'tokenizer.ggml.token_type':(9,numbers(KINDS)[4:]),
        'tokenizer.ggml.eos_token_id':(4,pack('<I',1))}
-    for k,v in {'block_count':2,'embedding_length':W,'attention.head_count':HEADS,'attention.head_count_kv':1,'attention.key_length':HEAD,
+    for k,v in {'block_count':LAYERS,'embedding_length':W,'attention.head_count':HEADS,'attention.head_count_kv':1,'attention.key_length':HEAD,
                 'attention.value_length':HEAD,'rope.dimension_count':HEAD,'feed_forward_length':512,'leading_dense_block_count':1,
-                'expert_count':E,'expert_used_count':2,'expert_feed_forward_length':HID,'expert_shared_count':1,'context_length':4096}.items():
+                'expert_count':E,'expert_used_count':USED,'expert_feed_forward_length':HID,'expert_shared_count':1,'context_length':4096}.items():
         m['minicpm5_moe.'+k]=(4,pack('<I',v))
     for k,v in {'attention.layer_norm_rms_epsilon':1e-6,'rope.freq_base':5e6,'expert_weights_scale':3.66}.items():
         m['minicpm5_moe.'+k]=(6,pack('<f',v))
@@ -119,15 +130,16 @@ def file(path,packed=False,meta={},tensors={},layout=None):
     if packed:
         size=HID*W//256*110
         stride=-(-3*size//4096)*4096
-        data=bytearray(stride*E)
-        for e in range(E):
-            for p,at in enumerate((0,size,2*size)):
-                data[e*stride+at:e*stride+at+size],weights[e,p]=matrix('Q3_K',W*HID)
-        t['blk.1.moe_exps_packed.weight']=((stride,1,1,E),24,bytes(data))
-        lay={'layout':'expert_major_packed','alignment':4096,'layers':[{'layer':1,'n_expert':E,'n_expert_used':2,'n_ff_exp':HID,'groups':[
-            {'expert_begin':0,'expert_count':E,'expert_stride':stride,'tensor_name':'blk.1.moe_exps_packed.weight','tensors':[
+        for l in range(1,LAYERS):
+            data=bytearray(stride*E)
+            for e in range(E):
+                for p,at in enumerate((0,size,2*size)):
+                    data[e*stride+at:e*stride+at+size],weights[e,p]=matrix('Q3_K',W*HID)
+            t[f'blk.{l}.moe_exps_packed.weight']=((stride,1,1,E),24,bytes(data))
+        lay={'layout':'expert_major_packed','alignment':4096,'layers':[{'layer':l,'n_expert':E,'n_expert_used':USED,'n_ff_exp':HID,'groups':[
+            {'expert_begin':0,'expert_count':E,'expert_stride':stride,'tensor_name':f'blk.{l}.moe_exps_packed.weight','tensors':[
              {'tensor_family':f'ffn_{p}_exps','offset_in_expert':i*size,'bytes_per_expert':size,'type':'Q3_K','ne':[W,HID]}
-             for i,p in enumerate(('gate','up','down'))]}]}]}
+             for i,p in enumerate(('gate','up','down'))]}]} for l in range(1,LAYERS)]}
         if layout: layout(lay['layers'][0]['groups'][0])
         m['les.moe.layout']=(8,string(json.dumps(lay)))
         m['les.moe.requires']=(9,strings(['moe.expert_major_packed_v1'])[4:])
@@ -270,6 +282,23 @@ def layers(root):
         assert run(*bad,ok=False).returncode==1,bad
     calm=False
 
+def gpu(root):
+    """The experts' GPU kernels, on a phone (tests/gpu_mcpm.cpp): experts of the real size, but only 24 a layer."""
+    global W,HID,E,USED,LAYERS,matrix
+    driver=Path('/system/lib64/libvulkan.so')   # (the phone's own; a Linux beside it may bring a software one)
+    if not (build/'gpu_mcpm').exists(): return
+    if not driver.exists(): return print('No phone GPU here: the kernels of MiniCPM5\'s experts were not run.')
+    before=W,HID,E,USED,LAYERS,matrix
+    W,HID,E,USED,LAYERS,matrix=2048,512,24,16,3,quick
+    try: file(root/'gpu',packed=True)
+    finally: W,HID,E,USED,LAYERS,matrix=before
+    env={**os.environ,'LD_PRELOAD':str(driver)}
+    sp.run([build/'gpu_mcpm',root/'gpu','check'],check=True,env=env)
+    run=lambda *a: sp.run([engine,*a,'--shards','1',root/'gpu','generate','8','ab'],capture_output=True,env=env)
+    for r in (run('--gpu-experts','--cache-mib','64'),run('--round-inputs')): assert r.returncode==0,r.stderr
+    assert run('--gpu-experts','--cache-mib','8').returncode==1 and run('--gpu-layers','--cache-mib','64').returncode==1
+    (root/'gpu').unlink()
+
 def tokens(path):
     ids={t:i for i,t in enumerate(VOCAB)}
     S=lambda *parts: [ids[p] if p in FIRST+VOCAB[-4:] else ids[spell(p)] for p in parts]
@@ -357,6 +386,7 @@ else:
     with tempfile.TemporaryDirectory() as tmp:
         path=files(Path(tmp))
         layers(Path(tmp))
+        gpu(Path(tmp))
         tokens(path)
         chats(path)
     server()
