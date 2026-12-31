@@ -1,8 +1,9 @@
-"""MiniCPM5 files without running the model: a tiny made-up file for formats, tokenizer, chat and calls.
+"""MiniCPM5: a tiny made-up file for formats, tokenizer, chat, calls and the slow pass of the CPU.
 With --real FILE...: the tokens of tests/mcpm_cases.json (made with the reference tokenizer) in real files."""
 import argparse
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -31,15 +32,17 @@ def ask(path,jobs,ok=True):
     return [json.loads(line) for line in r.stdout.splitlines()]
 
 def nibbles(codes): return bytes(codes[i]|codes[i+16]<<4 for i in range(16))
+calm=False   # weights a model can calculate with: about 1/16 each, so that no sigmoid ends at 0 or 1
 def block(kind):
     """One block of random codes: its bytes, and the weights they stand for."""
     d=rng.choice([.5,-.0625,.001953125,3.])
+    if calm: d={'Q4_0':2**-6,'Q4_1':2**-6,'Q5_0':2**-7,'Q3_K':3*2**-11,'Q6_K':3*2**-16}[kind]
     pick=lambda n,k: [rng.randrange(k) for _ in range(n)]
     if kind=='Q4_0':
         c=pick(32,16)
         return pack('<e',d)+nibbles(c),[d*(x-8) for x in c]
     if kind=='Q4_1':
-        c,m=pick(32,16),rng.choice([-.75,.125])
+        c,m=pick(32,16),-7.5*d if calm else rng.choice([-.75,.125])
         return pack('<ee',d,m)+nibbles(c),[d*x+m for x in c]
     if kind=='Q5_0':
         c=pick(32,32)
@@ -182,10 +185,90 @@ def files(root):
     ask(good,[])
     file(good)
     r=sp.run([engine,'--cache-mib','64','--shards','1',good,'serve','0'],capture_output=True)
-    assert r.returncode==1 and b'does not run in this version' in r.stderr
+    assert r.returncode==1 and b'can only be checked, slowly' in r.stderr
     r=sp.run([engine,'--overlay',good,'--shards','1',good,'inspect'],capture_output=True)
     assert r.returncode==1 and b'overlays are for Qwen4' in r.stderr
     return good
+
+def by_hand(weights,ids):
+    """The model written out in Python's doubles, a token at a time. Returns the scores after every token, and the experts taken."""
+    f32=lambda v: unpack('<f',pack('<f',v))[0]
+    eps,theta,scale=f32(1e-6),5e6,f32(3.66)
+    sig=lambda v: 1/(1+math.exp(-v))
+    rows=lambda w,c: [w[i:i+c] for i in range(0,len(w),c)]
+    named={k:rows(v,HEADS*HEAD if 'attn_output' in k else 512 if k=='blk.0.ffn_down.weight' else W) for k,v in weights.items()
+           if isinstance(k,str) and '_exps' not in k}
+    experts={e:[rows(weights[e,p],W) for p in range(3)] for e in range(E)}
+    times=lambda m,x: [math.fsum(a*b for a,b in zip(r,x,strict=True)) for r in m]
+    def norm(x,name):
+        n=math.sqrt(math.fsum(v*v for v in x)/len(x)+eps)
+        return [v/n*w for v,w in zip(x,named[name][0],strict=True)]
+    def turn(v,pos):
+        out=list(v)
+        for i in range(HEAD//2):
+            a,b,angle=v[i],v[i+HEAD//2],pos*theta**(-i/(HEAD//2))
+            out[i]=a*math.cos(angle)-b*math.sin(angle); out[i+HEAD//2]=b*math.cos(angle)+a*math.sin(angle)
+        return out
+    def block(gate,up,down,x): return times(down,[g*sig(g)*u for g,u in zip(times(gate,x),times(up,x))])
+    kept,scores,taken=[[],[]],[],[]
+    for pos,token in enumerate(ids):
+        x=named['token_embd.weight'][token]
+        for l in range(2):
+            m=lambda name: named[f'blk.{l}.{name}.weight']
+            h=norm(x,f'blk.{l}.attn_norm.weight')
+            q,gate=times(m('attn_q'),h),times(m('attn_gate'),h)
+            kept[l].append((turn(times(m('attn_k'),h),pos),times(m('attn_v'),h)))
+            out=[]
+            for a in range(HEADS):
+                query=turn(q[a*HEAD:(a+1)*HEAD],pos)
+                s=[math.exp(sum(x*y for x,y in zip(query,k))/math.sqrt(HEAD)) for k,_ in kept[l]]
+                out+=[sum(w*v[i] for w,(_,v) in zip(s,kept[l]))/sum(s)*sig(gate[a*HEAD+i]) for i in range(HEAD)]
+            x=[a+b for a,b in zip(x,times(m('attn_output'),out))]
+            h=norm(x,f'blk.{l}.ffn_norm.weight')
+            end='_shexp' if l else ''
+            y=block(m('ffn_gate'+end),m('ffn_up'+end),m('ffn_down'+end),h)
+            if l:
+                s=[sig(v) for v in times(m('ffn_gate_inp'),h)]
+                bias=weights['blk.1.exp_probs_b.bias']
+                chosen=sorted(range(E),key=lambda e: -(s[e]+bias[e]))[:2]
+                taken.append(chosen)
+                for e in chosen: y=[a+scale*s[e]/sum(s[c] for c in chosen)*b for a,b in zip(y,block(*experts[e],h))]
+            x=[a+b for a,b in zip(x,y)]
+        scores.append(times(named['output.weight'],norm(x,'output_norm.weight')))
+    return scores,taken
+
+def layers(root):
+    """The slow pass against by_hand, both layouts of the experts, together and one by one, then generate."""
+    global calm
+    calm=True
+    path=root/'calm'
+    ids=[0,270,33,80,80,41,268,VOCAB.index('</think>'),99]
+    run=lambda *a,ok=True: sp.run([engine,*a[0],'--shards','1',path,*map(str,a[1:])],check=ok,capture_output=True)
+    for packed in (False,True):
+        weights=file(path,packed,tensors={'blk.1.exp_probs_b.bias':((E,),0,pack('<3f',250.0625,250.03125,250))})
+        weights['blk.1.exp_probs_b.bias']=[.0625,.03125,0]   # (in doubles their size does not matter)
+        want,taken=by_hand(weights,ids)
+        assert len(set(map(frozenset,taken)))>1,'the tokens should not all take the same experts'
+        together=run([],'batch',*ids).stdout
+        got=unpack(f'<{len(ids)*len(VOCAB)}f',together)
+        worst=max(math.dist(got[i*len(VOCAB):(i+1)*len(VOCAB)],w)/math.hypot(*w) for i,w in enumerate(want))
+        assert worst<3e-6,worst
+        assert run([],'forward',*ids).stdout==together,'the result depends on how many tokens are read at once'
+        rounded=run(['--round-inputs'],'batch',*ids).stdout
+        close=unpack(f'<{len(ids)*len(VOCAB)}f',rounded)
+        assert rounded!=together and max(math.dist(close[i*len(VOCAB):(i+1)*len(VOCAB)],w)/math.hypot(*w) for i,w in enumerate(want))<.1
+    # greedy writing: every token is the best one after the text so far
+    word=lambda i: b''.join(bytes([byte.index(c)]) for c in VOCAB[i]) if KINDS[i]==1 else VOCAB[i].encode()
+    start,out=[0,VOCAB.index('a')],b''
+    for _ in range(6):
+        s=by_hand(weights,start)[0][-1]
+        best=max(range(len(s)),key=s.__getitem__)
+        if VOCAB[best] in ('</s>','<|im_end|>'): break
+        start.append(best); out+=word(best)
+    assert run(['--timings'],'generate',6,'<s>a').stdout==out
+    for bad in (([],'batch',len(VOCAB)),([],'batch'),(['--gpu-layers'],'batch',1),(['--thermal'],'generate',1,'a')):
+        assert run(*bad,ok=False).returncode==1,bad
+    calm=False
 
 def tokens(path):
     ids={t:i for i,t in enumerate(VOCAB)}
@@ -273,7 +356,8 @@ if a.real: real(a.real)
 else:
     with tempfile.TemporaryDirectory() as tmp:
         path=files(Path(tmp))
+        layers(Path(tmp))
         tokens(path)
         chats(path)
     server()
-    print('MiniCPM5 files, tokenizer, chat format and calls passed.')
+    print('MiniCPM5 files, tokenizer, chat format, calls and slow pass passed.')
