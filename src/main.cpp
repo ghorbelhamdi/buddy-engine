@@ -13,6 +13,9 @@
 #include "mcpm/reference.hpp"
 #ifdef BUDDY_SERVER
 #include "session.hpp"
+#ifdef BUDDY_VULKAN
+#include "mcpm/session.hpp"
+#endif
 #endif
 #include <fstream>
 #include <chrono>
@@ -190,10 +193,26 @@ int main(int argc, char** argv) try {
     if(m.kind==Family::minicpm5) {
         mcpm::Weights weights(m);
         const bool runs=cmd=="generate" || cmd=="forward" || cmd=="batch";
-        if(gpu_layers && runs) {
+        if(gpu_layers && (runs || serving)) {
 #ifdef BUDDY_VULKAN
-            require(budget && !round && !saved,"MiniCPM5 on the GPU needs --cache-mib");
+            // (--mtp and --gguf-dot, which Buddy gives, change nothing here)
+            require(budget && !round && !saved && !use_npu && !gpu_output && !overlay,"MiniCPM5 on the GPU takes --gpu-layers, --cache-mib, --cache-max-mib, --readers, --thermal and --timings");
+            gguf_dot::enabled=false;
+            if(serving) require(argc==5 || argc==6,"serve PORT [MODEL_ALIAS]");
             const auto runner=open_runner(weights,budget,budget_max,readers);
+            if(serving) {
+#ifdef BUDDY_SERVER
+                const auto port=number(argv[4]);
+                require(port<=65535,"invalid server port");
+                mcpm::Session session(m,*runner,adaptive);
+                service::serve(int(port),argc==6?argv[5]:"MiniCPM5-15B-A2.5B",
+                    [&](const Chat& chat,size_t limit){return session.prepare(chat,limit);},
+                    [&](const service::Check& check){return session.prepare_system(check);},m.kind);
+                return 0;
+#else
+                throw std::runtime_error("serve requires a SERVER=1 build");
+#endif
+            }
             run_mcpm(m,*runner,cmd,{argv+4,size_t(argc-4)},timings);
             return 0;
 #else

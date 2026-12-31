@@ -111,7 +111,12 @@ public:
     }
     // true when the state was saved
     bool store(const Reference& ref,const Speculator* spec,std::span<const uint32_t> system) const {
-        if(!enabled() || system.empty() || !std::ranges::equal(ref.history,system)) return false;
+        if(!std::ranges::equal(ref.history,system)) return false;
+        return store(system,48000,[&](const char* to) {save(to,ref,spec,Publication::managed_system);});
+    }
+    // write(path): the state of these tokens, so many bytes each
+    template<class Write> bool store(std::span<const uint32_t> system,uint64_t bytes_a_token,Write&& write) const {
+        if(!enabled() || system.empty()) return false;
         int slot=slot_for(system);
         struct stat st{};
         if(fstatat(directory,name(slot).c_str(),&st,AT_SYMLINK_NOFOLLOW)==0) {
@@ -121,12 +126,12 @@ public:
         // for the running app and preserve the previous file on failure.
         struct statvfs space{};
         if(fstatvfs(directory,&space)!=0 || !space.f_frsize ||
-           space.f_bavail < ((256ull<<20)+system.size()*48000ull)/space.f_frsize) {
+           space.f_bavail < ((256ull<<20)+system.size()*bytes_a_token)/space.f_frsize) {
             std::fprintf(stderr,"system_cache not saved: too little free storage\n");
             return false;
         }
         try {
-            save(path(slot).c_str(),ref,spec,Publication::managed_system);
+            write(path(slot).c_str());
             save_tokens(slot,system);
             std::fprintf(stderr,"system_cache saved_tokens=%zu slot=%d\n",system.size(),slot);
             return true;

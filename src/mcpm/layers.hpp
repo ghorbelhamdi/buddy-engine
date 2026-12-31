@@ -195,13 +195,13 @@ private:
             choose(c,l,tokens);
             if(l<size.first_expert_layer) continue;
             experts.finish();
-            if(poll) poll();
+            if(poll) poll(l);
             experts.apply_many(l,tokens,true);
         }
         experts.finish();
     }
 public:
-    std::function<void()> poll;              // between the layers of many tokens; it may throw, and nothing was read
+    std::function<void(size_t)> poll;        // between the layers of many tokens, with the layer's number; it may throw, and nothing was read
     size_t length=0;                         // tokens whose keys and values are there
     const size_t context;                    // most of them
 
@@ -347,6 +347,16 @@ public:
                 binds.push_back({i?&layers[l].v:&layers[l].k,n*part,part,more?pieces[n].memory:VK_NULL_HANDLE,more?(2*l+i)*part:0});
             gpu.bind(binds);
             if(!more) {gpu.free(pieces.back()); pieces.pop_back();}
+        }
+    }
+    // The keys and values of the first n tokens, as pieces of memory: to write them somewhere, or to fill them in (after
+    // hold(n)) and then call these tokens read.
+    template<class Use> void each_part(size_t n,Use&& use) const {
+        const size_t part=grown*key_bytes;
+        for(size_t l=0;l<layers.size();l++) for(size_t i=0;i<2;i++) for(size_t at=0;at<n;at+=grown) {
+            size_t tokens=std::min(grown,n-at);
+            if(!i) tokens=(tokens+127)/128*128;             // (keys lie in blocks of 128 tokens)
+            use(std::span(pieces.at(at/grown).data+(2*l+i)*part,tokens*key_bytes));
         }
     }
     // Forgets the tokens behind the first n.

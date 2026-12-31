@@ -2,6 +2,7 @@
 #pragma once
 #include "layers.hpp"
 #include "../sample.hpp"
+#include "../prefix.hpp"
 #include <fstream>
 
 namespace buddy::mcpm {
@@ -30,6 +31,7 @@ class Runner {
     std::unique_ptr<Experts> experts;
     std::unique_ptr<Layers> layers;
     std::vector<uint32_t> text;
+    size_t reading=0;                        // tokens of the part that is being read
     size_t written=0;                        // tokens read one by one
 
     // The keys grow into memory that other programs have left; when that gets short, into the experts' own.
@@ -45,14 +47,18 @@ public:
     static constexpr size_t floor=size_t(1200)<<20;    // memory that stays free while a text grows
     static constexpr size_t beside=size_t(1200)<<20;   // what this takes beside the experts, with a text of 4,096 tokens
     static constexpr size_t context=32768;
+    size_t proposed=0,accepted=0;            // drafts
     std::function<void()> poll;              // asked before every token and between a prompt's layers; it may throw: the text stays as it was
-    std::function<void(size_t)> on_read;     // tokens of the text read so far
+    std::function<void(size_t)> on_read;     // tokens of the text read so far, also within a part of a prompt
 
     Runner(const Weights& w,size_t bytes,size_t readers) {
         arena=std::make_unique<Arena>(gpu,w,std::max(bytes,Arena::smallest(w.sizes)),readers);
         experts=std::make_unique<Experts>(gpu,w,*arena);
         layers=std::make_unique<Layers>(gpu,w,*experts,context);
-        layers->poll=[this] {if(poll) poll();};
+        layers->poll=[this,n=w.sizes.layers](size_t layer) {
+            if(on_read) on_read(text.size()+reading*layer/n);
+            if(poll) poll();
+        };
         arena->fill();
     }
     std::span<const uint32_t> history() const {return text;}
@@ -70,13 +76,55 @@ public:
         while(!ids.empty()) {
             const auto part=ids.first(std::min(Layers::together,ids.size()));
             ids=ids.subspan(part.size());
+            if(poll) poll();
             make_room(text.size()+part.size());
+            reading=part.size();
             layers->read(part,score && ids.empty());
             if(part.size()==1 && ++written%16==0) arena->balance();
             text.insert(text.end(),part.begin(),part.end());
             if(on_read) on_read(text.size());
         }
         return layers->scores.as<float>();
+    }
+    // The next tokens after `last`, which was drawn already but not read: at least one, at most `most`, none after `stop`.
+    std::vector<uint32_t> next(uint32_t last,Sampler& sampler,size_t most,uint32_t stop) {
+        (void)most; (void)stop;
+        return {sampler.pick(read({&last,1}))};
+    }
+
+    // A text's start on storage: the tokens, their keys and values (28 KiB a token). The header is the one of all saved
+    // states (prefix.hpp), and says which files and engine they belong to.
+    static constexpr size_t saved_bytes=28672;
+    void save(const char* path,size_t tokens,const Model& model) const {
+        const uint64_t n=tokens;
+        require(n && n<=text.size(),"invalid saved prefix size");
+        const auto key=prefix::identity(model,false,true,false);
+        prefix::Writer out(path);
+        out.bytes(key.data(),key.size()*sizeof(uint64_t));
+        out.bytes(&n,sizeof n);
+        out.bytes(text.data(),n*sizeof(uint32_t));
+        layers->each_part(n,[&](std::span<uint8_t> part) {out.bytes(part.data(),part.size());});
+        out.publish(path,prefix::Publication::managed_system);
+    }
+    // The text is then the saved one, or empty if this throws.
+    void load(const char* path,const Model& model) {
+        cut(0);
+        const auto key=prefix::identity(model,false,true,false);
+        prefix::Reader in(path);
+        std::vector<uint64_t> stored(key.size());
+        in.bytes(stored.data(),stored.size()*sizeof(uint64_t));
+        require(stored==key,"incompatible prefix model, build or execution mode");
+        uint64_t n=0;
+        in.bytes(&n,sizeof n);
+        require(n && n<context,"invalid saved prefix size");
+        std::vector<uint32_t> ids(n);
+        in.bytes(ids.data(),n*sizeof(uint32_t));
+        make_room(n);
+        layers->hold(n);
+        layers->each_part(n,[&](std::span<uint8_t> part) {in.bytes(part.data(),part.size());});
+        in.verify();
+        text=std::move(ids);
+        layers->length=n;
     }
 };
 }

@@ -26,5 +26,29 @@ int main() {
     // same seed, same choices
     Sampler a({0.7f,0.8f,1.5f,20,9}),b({0.7f,0.8f,1.5f,20,9});
     for(int i=0;i<50;i++) check(a.pick(s)==b.pick(s),"seeded draws repeat");
+    // without top_k only a part of the scores is sorted: the same draws as with all of them sorted
+    std::mt19937 random(5);
+    std::normal_distribution<float> normal(0,4);
+    for(float top_p:{0.5f,0.9f,0.95f,0.999f}) for(float temperature:{0.5f,1.0f,1.7f}) {
+        Sampler some({temperature,top_p,0,0,11});
+        std::mt19937_64 same(11);
+        for(int round=0;round<40;round++) {
+            std::vector<float> many(5003);
+            for(auto& v:many) v=normal(random);
+            std::vector<uint32_t> order(many.size());
+            for(uint32_t i=0;i<order.size();i++) order[i]=i;
+            std::sort(order.begin(),order.end(),[&](auto a,auto b) {return many[a]>many[b];});
+            double sum=0,run=0,total=0;
+            auto weight=[&](uint32_t i) {return std::exp((double(many[i])-double(many[order[0]]))/double(temperature));};
+            for(auto i:order) sum+=weight(i);
+            size_t keep=0;
+            while(run<double(top_p)*sum) run+=weight(order[keep++]);
+            for(size_t i=0;i<keep;i++) total+=weight(order[i]);
+            double r=std::uniform_real_distribution<double>(0,total)(same);
+            size_t i=0;
+            while(i+1<keep && (r-=weight(order[i]))>0) ++i;
+            check(some.pick(many)==order[i],"top_p without top_k");
+        }
+    }
     std::puts("sample: ok");
 }

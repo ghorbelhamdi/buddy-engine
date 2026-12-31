@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -35,6 +36,7 @@ public:
         }
         // the top_k best (all of them when 0), best first
         const size_t k=s.top_k?std::min(s.top_k,n):n;
+        double total_known=0;   // of the weights of all tokens, when only some are candidates
         cand.clear();
         if(k<n) {
             for(size_t i=0;i<n;i++) {
@@ -46,13 +48,26 @@ public:
                     std::push_heap(cand.begin(),cand.end(),worse);
                 }
             }
-        } else for(size_t i=0;i<n;i++) cand.push_back({score(i),uint32_t(i)});
+        } else {
+            // Without a top_k, sorting every token's score takes longer than anything else here. Those that together
+            // cannot make up what top_p leaves out are not among the kept ones, and need not be sorted.
+            float floor=-INFINITY;
+            if(s.top_p<1) {
+                const float top=*std::max_element(scores.begin(),scores.end());
+                const double all=weights(scores,top,1/s.temperature);
+                // (a penalty lowers the sum by an unknown part: then with room to spare)
+                floor=top+float(s.temperature*std::log((1-double(s.top_p))*all/double(n)*(s.presence!=0?0:1)));
+                total_known=s.presence!=0?0:all;
+            }
+            for(size_t i=0;i<n;i++) if(scores[i]>=floor) cand.push_back({score(i),uint32_t(i)});
+        }
         std::sort(cand.begin(),cand.end(),[](auto& a,auto& b){return a.first>b.first;});
         // probabilities at this temperature, then cut at top_p
         const double top=cand[0].first;
         probs.resize(cand.size());
         double sum=0;
         for(size_t i=0;i<cand.size();i++) sum+=probs[i]=std::exp((cand[i].first-top)/s.temperature);
+        if(total_known>0) sum=total_known;
         size_t keep=cand.size();
         if(s.top_p<1) {
             double run=0;
@@ -72,6 +87,28 @@ public:
     }
 
 private:
+    // The sum of exp((score - top) * by), in loops that the compiler turns into vector instructions.
+    static double weights(std::span<const float> scores,float top,float by) {
+        constexpr size_t wide=16;
+        double all=0;
+        for(size_t at=0;at<scores.size();at+=512) {
+            const auto part=scores.subspan(at,std::min<size_t>(512,scores.size()-at));
+            float sums[wide]={};
+            for(size_t i=0;i<part.size();i+=wide) {
+                float x[wide];
+                for(size_t j=0;j<wide;j++) x[j]=i+j<part.size()?(part[i+j]-top)*by:-100;
+                for(size_t j=0;j<wide;j++) {
+                    const float v=x[j]<-87?-87:x[j];
+                    const int32_t n=int32_t(v*1.44269504f-0.5f);              // v = n ln 2 + r, r within half of ln 2
+                    const float r=(v-float(n)*0.693359375f)+float(n)*2.12194440e-4f;
+                    const float e=1+r*(1+r*(0.5f+r*(1.66666667e-1f+r*(4.16666667e-2f+r*(8.33333333e-3f+r*1.38888889e-3f)))));
+                    sums[j]+=e*std::bit_cast<float>((n+127)<<23);
+                }
+            }
+            for(float a:sums) all+=double(a);
+        }
+        return all;
+    }
     uint32_t note(uint32_t token) {seen.insert(token); return token;}
     static bool worse(const std::pair<float,uint32_t>& a,const std::pair<float,uint32_t>& b) {return a.first>b.first;}
     Sampling s;
