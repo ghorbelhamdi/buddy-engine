@@ -13,6 +13,7 @@ namespace spv {
 #include "spv_m_dense6.inc"
 #include "spv_m_dense4_few.inc"
 #include "spv_m_dense6_few.inc"
+#include "spv_m_dense4_four.inc"
 #include "spv_m_dense4_many.inc"
 #include "spv_m_dense6_many.inc"
 }
@@ -34,7 +35,6 @@ private:
     using Counts=Experts::Counts;
     static constexpr uint32_t width=2048,inner=4096,keys=256,key_bytes=keys*2;
     struct DensePush {uint32_t rows,blocks,add,first,stride,tokens;};
-    struct SplitPush {uint32_t first,blocks;};
     struct SiluPush {uint32_t hidden,up;};
     struct Dense {Matrix matrix; VkDescriptorSet to{}; Step size{};};
     struct Layer {
@@ -49,7 +49,8 @@ private:
     const Weights& weights;
     const Sizes& size;
     Experts& experts;
-    Device::Kernel dense[2][3],prep,split,merge,silu;     // [six bits][one token; one and few rows; many]
+    // [six bits][one token; one and few rows; many, 8 of them or, with six bits, 4 a workgroup; up to 4]
+    Device::Kernel dense[2][4],prep,split,merge,silu;
     Device::Buffer at,turn,queries,gates,new_keys,new_values,halves,o,os,ol,s,ss,sl,output_norm;
     std::vector<Layer> layers;
     Dense output;
@@ -58,104 +59,110 @@ private:
     std::vector<Device::Piece> pieces;
     std::vector<double> frequencies;
 
-    // tokens 0: one, as recorded commands take it
-    void times(VkCommandBuffer c,const Dense& d,uint32_t tokens,bool add=false,uint32_t first=0,uint32_t stride=0) {
-        const auto& kernel=dense[d.matrix.six][tokens?2:d.matrix.rows==512 || (d.matrix.six && d.matrix.rows==256)];
-        gpu.use(c,kernel,d.to);
-        gpu.push(c,kernel,DensePush{d.matrix.rows,d.matrix.blocks,add,first,stride,std::max(1u,tokens)});
-        const uint32_t columns=d.matrix.six?4:8;             // (NC of the kernels for many; their NR is 2)
-        if(tokens) gpu.dispatch(c,d.matrix.rows/256,(tokens+columns-1)/columns);
-        else experts.dispatch(c,d.size,false);
+    // How a step is recorded. `one`: for one token, with sizes that a router can clear. `prompt`: many tokens, no such
+    // thing, as the CPU looks at the routes. `few`: up to 8 tokens, drafts among them, again with sizes that can be cleared.
+    enum class Way {one,prompt,few};
+    static constexpr uint32_t most_few=Experts::few;
+    struct Few {                             // the recorded steps for so many tokens
+        std::vector<Counts> sizes;
+        uint32_t split_size=0;               // which of them grows with the text
+        VkCommandBuffer whole{},finish{};
+        std::vector<VkCommandBuffer> rest;   // by layer: from its experts to the next one's router
+    };
+    std::array<Few,most_few+1> few;
+    std::vector<Counts>* sizes=nullptr;      // of the Few that is being recorded
+    uint32_t entry(Counts x) {
+        const auto hit=std::ranges::find(*sizes,x);
+        if(hit!=sizes->end()) return uint32_t(hit-sizes->begin());
+        sizes->push_back(x);
+        require(sizes->size()<=Step::most_sizes,"too many dispatch sizes");
+        return uint32_t(sizes->size()-1);
     }
-    void normed(VkCommandBuffer c,VkDescriptorSet set,uint32_t tokens) {
+    void go(VkCommandBuffer c,Way way,Step size_of_one,uint32_t x,uint32_t y=1,uint32_t z=1) {
+        if(way==Way::one) experts.dispatch(c,size_of_one,false);
+        else if(way==Way::prompt) gpu.dispatch(c,x,y,z);
+        else gpu.dispatch(c,experts.counts_now,entry({x,y,z}));
+    }
+    void times(VkCommandBuffer c,const Dense& d,Way way,uint32_t tokens,bool add=false,uint32_t first=0,uint32_t stride=0) {
+        const auto& m=d.matrix;
+        const bool four=m.six || tokens<=4;
+        const auto& kernel=dense[m.six][way==Way::one?m.rows==512 || (m.six && m.rows==256):four && !m.six?3:2];
+        gpu.use(c,kernel,d.to);
+        gpu.push(c,kernel,DensePush{m.rows,m.blocks,add,first,stride,tokens});
+        go(c,way,d.size,m.rows/256,(tokens+(four?3:7))/(four?4:8));      // (the kernels take 256 rows a workgroup)
+    }
+    void normed(VkCommandBuffer c,VkDescriptorSet set,Way way,uint32_t tokens) {
         gpu.use(c,experts.norm,set);
         gpu.push(c,experts.norm,Experts::NormPush{size.epsilon,0});
-        if(tokens) gpu.dispatch(c,tokens);
-        else experts.dispatch(c,Step::once,false);
+        go(c,way,Step::once,tokens);
         gpu.barrier(c);
     }
-    void attention(VkCommandBuffer c,size_t l,uint32_t tokens) {
+    void attention(VkCommandBuffer c,size_t l,Way way,uint32_t tokens) {
         auto& a=layers[l];
-        normed(c,a.to_norm,tokens);
+        normed(c,a.to_norm,way,tokens);
         // (In this order: the GPU overlaps dispatches of one kernel, but finishes them before those of another.)
-        times(c,a.value,tokens,false,0,keys);
-        times(c,a.key,tokens,false,0,keys);
-        times(c,a.query,tokens,false,0,inner);
-        times(c,a.gate,tokens,false,0,inner);
+        times(c,a.value,way,tokens,false,0,keys);
+        times(c,a.key,way,tokens,false,0,keys);
+        times(c,a.query,way,tokens,false,0,inner);
+        times(c,a.gate,way,tokens,false,0,inner);
         gpu.barrier(c);
         gpu.use(c,prep,a.to_prep);
-        if(tokens) gpu.dispatch(c,tokens);
-        else experts.dispatch(c,Step::once,false);
+        go(c,way,Step::once,tokens);
         gpu.barrier(c);
         // As many tokens at once as the room for the blocks' sums is enough for.
-        const auto blocks=uint32_t((length+std::max(1u,tokens)-1)/128+1);
-        const auto most=uint32_t(experts.parts.size/(size.heads*blocks*132*4));
-        for(uint32_t first=0;first<std::max(1u,tokens);first+=most) {
+        const auto blocks=way==Way::prompt?uint32_t((length+tokens-1)/128+1):1;
+        const auto most=way==Way::prompt?uint32_t(experts.parts.size/(size.heads*blocks*132*4)):tokens;
+        for(uint32_t first=0;first<tokens;first+=most) {
             const auto n=std::min(tokens-first,most);
-            const SplitPush push{first,tokens?blocks:0};
             gpu.use(c,split,a.to_split);
-            gpu.push(c,split,push);
-            if(tokens) gpu.dispatch(c,2,blocks,n);
-            else experts.dispatch(c,Step::split_step,false);
+            gpu.push(c,split,first);
+            if(way==Way::few) gpu.dispatch(c,experts.counts_now,0);      // (the first size is its own: see `recorded`)
+            else go(c,way,Step::split_step,2,blocks,n);
             gpu.barrier(c);
             gpu.use(c,merge,to_merge);
-            gpu.push(c,merge,push);
-            if(tokens) gpu.dispatch(c,uint32_t(size.heads),n);
-            else experts.dispatch(c,Step::heads,false);
+            gpu.push(c,merge,first);
+            go(c,way,Step::heads,uint32_t(size.heads),n);
             gpu.barrier(c);
-            if(!tokens) break;
         }
-        times(c,a.out,tokens,true,0,width);
+        times(c,a.out,way,tokens,true,0,width);
         gpu.barrier(c);
     }
     // The feed-forward block up to where the experts are known; layer 0, which has none, up to its down matrix.
-    void choose(VkCommandBuffer c,size_t l,uint32_t tokens) {
+    void choose(VkCommandBuffer c,size_t l,Way way,uint32_t tokens) {
         auto& a=layers[l];
         const bool routed=l>=size.first_expert_layer;
         const uint32_t hidden=a.ffn_gate.matrix.rows,up=uint32_t(together)*hidden;
-        normed(c,a.to_ffn_norm,tokens);
-        times(c,a.ffn_gate,tokens,false,0,hidden);
-        times(c,a.ffn_up,tokens,false,up,hidden);
-        const auto shared=[&] {
-            gpu.use(c,silu,to_silu);
-            gpu.push(c,silu,SiluPush{hidden,up});
-            if(tokens) gpu.dispatch(c,hidden/128,tokens);
-            else experts.dispatch(c,hidden==512?Step::rows512:Step::rows8192,false);
-        };
-        if(!routed) gpu.barrier(c);
-        else {
-            auto& e=experts.layers[l-size.first_expert_layer];
-            if(tokens) {
-                gpu.use(c,experts.score_many,e.to_score_many);
-                gpu.push(c,experts.score_many,Counts{uint32_t(size.experts),width,8});
-                gpu.dispatch(c,experts.counts[Step::scores_step][0],(tokens+7)/8);
-            } else {
-                gpu.use(c,experts.score,e.to_score);
-                gpu.push(c,experts.score,Counts{uint32_t(size.experts),width,1});
-                experts.dispatch(c,Step::scores_step,false);
-            }
-            gpu.barrier(c);
-        }
-        shared();
+        normed(c,a.to_ffn_norm,way,tokens);
+        times(c,a.ffn_gate,way,tokens,false,0,hidden);
+        times(c,a.ffn_up,way,tokens,false,up,hidden);
+        const auto* e=routed?&experts.layers[l-size.first_expert_layer]:nullptr;
         if(routed) {
-            auto& e=experts.layers[l-size.first_expert_layer];
-            const auto sizes=uint32_t(tokens?0:Step::steps);
+            const auto& kernel=way==Way::one?experts.score:experts.score_many;
+            gpu.use(c,kernel,way==Way::one?e->to_score:e->to_score_many);
+            gpu.push(c,kernel,Counts{uint32_t(size.experts),width,tokens});
+            go(c,way,Step::scores_step,uint32_t(size.experts+31)/32,(tokens+3)/4);
+        }
+        gpu.barrier(c);
+        gpu.use(c,silu,to_silu);
+        gpu.push(c,silu,SiluPush{hidden,up});
+        go(c,way,hidden==512?Step::rows512:Step::rows8192,hidden/128,tokens);
+        if(routed) {
+            const uint32_t clears=way==Way::prompt?0:way==Way::few?Step::most_sizes:Step::steps;
             gpu.before_sizes_change(c);
-            gpu.use(c,experts.route,tokens?e.to_route_many:e.to_route);
-            gpu.push(c,experts.route,Experts::RoutePush{uint32_t(l),uint32_t(size.experts),size.scale,sizes});
-            if(tokens) gpu.dispatch(c,tokens);
-            else experts.dispatch(c,Step::once,false);
+            gpu.use(c,experts.route,way==Way::prompt?e->to_route_many:e->to_route);
+            gpu.push(c,experts.route,Experts::RoutePush{uint32_t(l),uint32_t(size.experts),size.scale,clears});
+            go(c,way,Step::once,tokens);
         }
         gpu.barrier_sizes(c);
-        if(!routed || tokens) {
-            times(c,a.ffn_down,tokens,true,0,width);
+        if(!routed || way==Way::prompt) {
+            times(c,a.ffn_down,way,tokens,true,0,width);
             gpu.barrier(c);
         }
     }
     // The experts of one token; the shared one's down matrix beside the first half of the others.
     void apply(VkCommandBuffer c,size_t l,bool late=false) {
         auto& e=experts.layers[l-size.first_expert_layer];
-        if(!late) times(c,layers[l].ffn_down,0,true,0,width);
+        if(!late) times(c,layers[l].ffn_down,Way::one,1,true,0,width);
         gpu.use(c,experts.gate_up,e.to_gate_up);
         gpu.push(c,experts.gate_up,uint32_t(late));
         experts.dispatch(c,Step::gate_up_step,false);
@@ -164,8 +171,70 @@ private:
         gpu.push(c,experts.down,uint32_t(1));
         experts.dispatch(c,Step::down_step,false);
     }
+    // The experts of a few tokens, each once for up to three of them.
+    void apply_few(VkCommandBuffer c,size_t l,uint32_t tokens) {
+        auto& e=experts.layers[l-size.first_expert_layer];
+        times(c,layers[l].ffn_down,Way::few,tokens,true,0,width);
+        gpu.before_sizes_change(c);
+        gpu.use(c,experts.sort,e.to_sort);
+        gpu.push(c,experts.sort,Counts{tokens,1,2});                     // (the second and third size are theirs)
+        go(c,Way::few,Step::once,1);
+        gpu.barrier_sizes(c);
+        gpu.use(c,experts.gate_up_group,e.to_gate_up_group);
+        gpu.dispatch(c,experts.counts_now,1);
+        gpu.barrier(c);
+        gpu.use(c,experts.down_group,e.to_down_group);
+        gpu.dispatch(c,experts.counts_now,2);
+        gpu.barrier(c);
+        gpu.use(c,experts.sum,e.to_sum_few);
+        gpu.push(c,experts.sum,uint32_t(1));
+        go(c,Way::few,Step::once,width/256,tokens);
+    }
+    void scored(VkCommandBuffer c,Way way,uint32_t tokens) {
+        normed(c,to_output_norm,way,tokens);
+        times(c,output,way,tokens,false,0,uint32_t(size.vocabulary));
+    }
+    const Few& steps_for(uint32_t tokens) {
+        auto& f=few.at(tokens);
+        if(f.whole) return f;
+        // (three sizes that change: with the text's length, and with the number of different experts)
+        f.sizes={{2,1,tokens},{512/256,0,1},{width/256,0,1}};
+        sizes=&f.sizes;
+        const auto on=[&](auto c,size_t l) {
+            apply_few(c,l,tokens);
+            gpu.barrier(c);
+            if(l+1==size.layers) return;
+            attention(c,l+1,Way::few,tokens);
+            choose(c,l+1,Way::few,tokens);
+        };
+        f.whole=recorded([&](auto c) {
+            for(size_t l=0;l<=size.first_expert_layer;l++) {
+                attention(c,l,Way::few,tokens);
+                choose(c,l,Way::few,tokens);
+            }
+            for(size_t l=size.first_expert_layer;l<size.layers;l++) on(c,l);
+            scored(c,Way::few,tokens);
+        });
+        f.rest.resize(size.layers);
+        for(size_t l=size.first_expert_layer;l<size.layers;l++) f.rest[l]=recorded([&](auto c) {on(c,l);});
+        f.finish=recorded([&](auto c) {scored(c,Way::few,tokens);});
+        sizes=nullptr;
+        return f;
+    }
+    template<class Steps> VkCommandBuffer recorded(Steps&& steps) {
+        const auto c=gpu.record();
+        steps(c);
+        gpu.finish(c);
+        return c;
+    }
+    void embed(std::span<const uint32_t> ids) {
+        const auto& table=weights.at("token_embd.weight");
+        for(auto id:ids) require(id<size.vocabulary,"token outside the vocabulary");
+        for(size_t t=0;t<ids.size();t++) decode(table,ids[t],experts.state.as<float>().subspan(t*width,width));
+    }
     void prepare(size_t tokens) {
         at.as<uint32_t>()[0]=uint32_t(length);
+        at.as<uint32_t>()[1]=uint32_t((length+tokens-1)/128+1);
         auto out=turn.as<float>();
         for(size_t t=0,i=0;t<tokens;t++) for(double f:frequencies) {
             const double angle=double(length+t)*f;
@@ -191,14 +260,24 @@ private:
         experts.before.clear();
         gpu.restart(c);
         for(size_t l=0;l<size.layers;l++) {
-            attention(c,l,tokens);
-            choose(c,l,tokens);
+            attention(c,l,Way::prompt,tokens);
+            choose(c,l,Way::prompt,tokens);
             if(l<size.first_expert_layer) continue;
             experts.finish();
             if(poll) poll(l);
             experts.apply_many(l,tokens,true);
         }
         experts.finish();
+    }
+    // A few tokens in one submission, the scores of all of them included.
+    void several(uint32_t tokens) {
+        prepare(tokens);
+        const auto& f=steps_for(tokens);
+        few[tokens].sizes[0][1]=uint32_t((length+tokens-1)/128+1);
+        experts.run_few(f.whole,f.sizes,tokens,[&](size_t l,auto& next) {
+            next.insert(next.end(),f.rest.begin()+long(l),f.rest.end());
+            next.push_back(f.finish);
+        });
     }
 public:
     std::function<void(size_t)> poll;        // between the layers of many tokens, with the layer's number; it may throw, and nothing was read
@@ -216,12 +295,13 @@ public:
         dense[1][1]=gpu.kernel(spv::spv_m_dense6_few,5,24);
         dense[0][2]=gpu.kernel(spv::spv_m_dense4_many,5,24);
         dense[1][2]=gpu.kernel(spv::spv_m_dense6_many,5,24);
+        dense[0][3]=gpu.kernel(spv::spv_m_dense4_four,5,24);
         prep=gpu.kernel(spv::spv_m_prep,8,0);
-        split=gpu.kernel(spv::spv_m_split,5,8);
-        merge=gpu.kernel(spv::spv_m_merge,6,8);
+        split=gpu.kernel(spv::spv_m_split,5,4);
+        merge=gpu.kernel(spv::spv_m_merge,6,4);
         silu=gpu.kernel(spv::spv_m_silu,4,8);
         constexpr size_t T=together;
-        at=gpu.buffer(4);
+        at=gpu.buffer(8);
         turn=gpu.buffer(T*size.head*4);
         queries=gpu.buffer(T*inner*4);
         gates=gpu.buffer(T*inner*4);
@@ -234,7 +314,7 @@ public:
         s=gpu.buffer(T*size.dense);
         ss=gpu.buffer(T*size.dense/32*4);
         sl=gpu.buffer(T*size.dense/32*4);
-        scores=gpu.buffer(size.vocabulary*4);
+        scores=gpu.buffer(most_few*size.vocabulary*4);
         to_merge=gpu.set(merge,{&experts.parts,&gates,&at,&o,&os,&ol});
         to_silu=gpu.set(silu,{&experts.parts,&s,&ss,&sl});
         const auto floats=[&](const Tensor& t) {
@@ -251,12 +331,6 @@ public:
         };
         using Inputs=std::array<const Device::Buffer*,3>;
         const Inputs x{&experts.x,&experts.xs,&experts.xl},of_attention{&o,&os,&ol},of_silu{&s,&ss,&sl};
-        const auto recorded=[&](auto&& steps) {
-            const auto c=gpu.record();
-            steps(c);
-            gpu.finish(c);
-            return c;
-        };
         for(size_t l=0;l<size.layers;l++) {
             const bool routed=l>=size.first_expert_layer;
             const std::string end=routed?"_shexp.weight":".weight";
@@ -284,13 +358,13 @@ public:
         const auto next_router=[&](auto c,size_t l) {        // from the experts of layer l
             if(l+1==size.layers) return;
             gpu.barrier(c);
-            attention(c,l+1,0);
-            choose(c,l+1,0);
+            attention(c,l+1,Way::one,1);
+            choose(c,l+1,Way::one,1);
         };
         for(size_t l=size.first_expert_layer;l<size.layers;l++) {
             auto& a=layers[l];
             a.early=recorded([&](auto c) {
-                times(c,a.ffn_down,0,true,0,width);
+                times(c,a.ffn_down,Way::one,1,true,0,width);
                 gpu.use(c,experts.gate_up,experts.layers[l-size.first_expert_layer].to_gate_up);
                 gpu.push(c,experts.gate_up,uint32_t(0));
                 experts.dispatch(c,Step::gate_up_step,false);
@@ -301,16 +375,12 @@ public:
         output_norm=floats(w.at("output_norm.weight"));
         to_output_norm=gpu.set(experts.norm,{&experts.state,&output_norm,&experts.h,&experts.x,&experts.xs,&experts.xl});
         output=matrix(w.at("output.weight"),Step::vocabulary,x,scores);
-        const auto scored=[&](auto c) {
-            normed(c,to_output_norm,0);
-            times(c,output,0);
-        };
-        finish=recorded(scored);
+        finish=recorded([&](auto c) {scored(c,Way::one,1);});
         // (one large command buffer: each one adds to the time a submission takes)
         for(bool score:{false,true}) (score?whole_scored:whole)=recorded([&](auto c) {
             for(size_t l=0;l<=size.first_expert_layer;l++) {
-                attention(c,l,0);
-                choose(c,l,0);
+                attention(c,l,Way::one,1);
+                choose(c,l,Way::one,1);
             }
             for(size_t l=size.first_expert_layer;l<size.layers;l++) {
                 apply(c,l);
@@ -318,14 +388,14 @@ public:
             }
             if(score) {
                 gpu.barrier(c);
-                scored(c);
+                scored(c,Way::one,1);
             }
         });
         for(size_t i=0;i<size.head/2;i++) frequencies.push_back(std::pow(double(size.theta),-double(i)/double(size.head/2)));
     }
     Layers(const Layers&)=delete;
 
-    Device::Buffer scores;                   // of the next token
+    Device::Buffer scores;                   // of the next token; after read_few, of the token after each of them
     size_t weight_bytes=0;
 
     static size_t piece_bytes(const Sizes& s) {return 2*s.layers*grown*key_bytes;}
@@ -361,15 +431,20 @@ public:
     }
     // Forgets the tokens behind the first n.
     void cut(size_t n) {length=std::min(length,n);}
+    // Reads up to 8 tokens in one step, with the scores of all: for drafts, of which cut() then takes back the wrong ones.
+    void read_few(std::span<const uint32_t> ids) {
+        require(ids.size()>=2 && ids.size()<=most_few && ids.size()<=context-length,"no such step");
+        embed(ids);
+        several(uint32_t(ids.size()));
+        length+=ids.size();
+    }
     // Reads tokens after those that are there. With score, `scores` then holds the next token's.
     void read(std::span<const uint32_t> ids,bool score=true) {
         require(!ids.empty() && ids.size()<=context-length,"no tokens, or more than the context holds");
-        for(auto id:ids) require(id<size.vocabulary,"token outside the vocabulary");
-        const auto& table=weights.at("token_embd.weight");
         while(!ids.empty()) {
             const auto part=ids.first(std::min(together,ids.size()));
             ids=ids.subspan(part.size());
-            for(size_t t=0;t<part.size();t++) decode(table,part[t],experts.state.as<float>().subspan(t*width,width));
+            embed(part);
             const bool last=score && ids.empty();
             if(part.size()==1) one(last);
             else {

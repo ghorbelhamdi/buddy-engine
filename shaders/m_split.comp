@@ -9,9 +9,9 @@ layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) readonly buffer QHb { uvec4 Q[]; };       // [token][32 heads][16]: half floats
 layout(set=0,binding=1,std430) readonly buffer KCb { uvec4 K[]; };       // [128 tokens][2][16][token]
 layout(set=0,binding=2,std430) readonly buffer VCb { uvec4 V[]; };       // [token][2][16]
-layout(set=0,binding=3,std430) readonly buffer Ab { uint AT; };          // the first token's position
+layout(set=0,binding=3,std430) readonly buffer Ab { uint AT, BLOCKS; };  // the first token's position; blocks of 128 tokens up to the last one's
 layout(set=0,binding=4,std430) writeonly buffer Pb { vec4 PART[]; };     // [token][32 heads][block][33]: 128 sums; largest score, sum of the weights
-layout(push_constant) uniform P { uint first; uint blocks; } p;          // first token of this dispatch; blocks in PART (0: the grid's)
+layout(push_constant) uniform P { uint first; } p;                       // first token of this dispatch
 shared vec4 s[4][128];      // [heads / 4][key]: a component a head
 shared vec4 red[128];
 vec4 low(uvec4 a) { return vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y)); }
@@ -19,7 +19,7 @@ vec4 high(uvec4 a) { return vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w)); }
 #define FOUR(i) [[unroll]] for (uint i = 0u; i < 4u; i++)
 void main() {
     uint lane = gl_LocalInvocationID.x, side = gl_WorkGroupID.x, block = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
-    uint n = AT + p.first + t + 1u, blocks = p.blocks != 0u ? p.blocks : gl_NumWorkGroups.y;
+    uint n = AT + p.first + t + 1u;
     if (block * 128u >= n) return;
     uint count = min(128u, n - block * 128u), hb = lane / 32u, a = lane % 32u;
     {
@@ -77,7 +77,7 @@ void main() {
     if (odd == 1u) FOUR(i) { s[i][pair] = o0[i]; s[i][pair + 64u] = o1[i]; }
     barrier();
     if (odd == 0u) FOUR(i) {
-        uint to = (t * 32u + side * 16u + hb * 4u + i) * blocks + block;
+        uint to = (t * 32u + side * 16u + hb * 4u + i) * BLOCKS + block;
         PART[to * 33u + 2u * e] = o0[i] + s[i][pair];
         PART[to * 33u + 2u * e + 1u] = o1[i] + s[i][pair + 64u];
         if (e == 0u) PART[to * 33u + 32u] = vec4(most[i], total[i], 0.0, 0.0);

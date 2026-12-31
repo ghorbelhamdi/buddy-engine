@@ -54,17 +54,17 @@ struct LayersProbe {
             e.counts[Layers::Step::split_step]={2,uint32_t(L.length/128+1),1};
             std::vector<VkCommandBuffer> all;
             auto record=[&](auto&& steps) {all.push_back(L.gpu.record()); steps(all.back()); L.gpu.finish(all.back());};
-            if(!rest) record([&](auto c) {L.attention(c,l,0);});
-            else record([&](auto c) {L.choose(c,l,0);});
+            if(!rest) record([&](auto c) {L.attention(c,l,Layers::Way::one,1);});
+            else record([&](auto c) {L.choose(c,l,Layers::Way::one,1);});
             if(rest && routed) record([&](auto c) {L.apply(c,l);});
             const auto none=[&](size_t) {return all[0];};
             e.run(all,l,l+(rest && routed),none,[](size_t,auto&) {throw std::runtime_error("halted with every expert in memory");});
             return;
         }
         L.gpu.restart(e.scratch);
-        if(!rest) L.attention(e.scratch,l,tokens);
+        if(!rest) L.attention(e.scratch,l,Layers::Way::prompt,tokens);
         else {
-            L.choose(e.scratch,l,tokens);
+            L.choose(e.scratch,l,Layers::Way::prompt,tokens);
             if(routed) {e.finish(); e.apply_many(l,tokens,true);}
         }
         e.finish();
@@ -82,13 +82,12 @@ struct LayersProbe {
         std::vector<size_t> starts;
         for(size_t l=0;l<L.size.layers;l++) {
             starts.push_back(L.gpu.marks-1);
-            L.attention(c,l,0);
-            L.choose(c,l,0);
+            L.attention(c,l,Layers::Way::one,1);
+            L.choose(c,l,Layers::Way::one,1);
             if(l>=L.size.first_expert_layer) {L.apply(c,l); L.gpu.barrier(c);}
         }
         const auto before=L.gpu.marks-1;
-        L.normed(c,L.to_output_norm,0);
-        L.times(c,L.output,0);
+        L.scored(c,Layers::Way::one,1);
         L.gpu.barrier(c);
         const auto count=std::exchange(L.gpu.marks,0);
         L.gpu.finish(c);

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// The router's scores for several tokens: W x with floats. A workgroup takes 32 rows and 4 tokens; a lane has 4 of each in
+// its registers, for a sixteenth of the columns.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { vec4 W[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { vec4 X[]; };
+layout(set=0,binding=2,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint rows; uint cols; uint tokens; } p;
+shared vec4 red[4][128];   // [token]: a component a row
+#define FOUR(i) [[unroll]] for (uint i = 0u; i < 4u; i++)
+void main() {
+    uint lane = gl_LocalInvocationID.x, l = lane % 16u, row = gl_WorkGroupID.x * 32u + lane / 16u * 4u, first = gl_WorkGroupID.y * 4u, wide = p.cols / 4u;
+    vec4 sum[4];
+    FOUR(t) sum[t] = vec4(0.0);
+    for (uint i = l; i < wide; i += 16u) {
+        vec4 w[4], x[4];
+        FOUR(r) w[r] = W[min(row + r, p.rows - 1u) * wide + i];
+        FOUR(t) x[t] = X[min(first + t, p.tokens - 1u) * wide + i];
+        FOUR(t) FOUR(r) sum[t][r] += dot(w[r], x[t]);
+    }
+    FOUR(t) red[t][lane] = sum[t];
+    barrier();
+    [[unroll]] for (uint s = 8u; s > 0u; s >>= 1u) { if (l < s) FOUR(t) red[t][lane] += red[t][lane + s]; barrier(); }
+    if (l == 0u) FOUR(t) FOUR(r) if (first + t < p.tokens && row + r < p.rows) Y[(first + t) * p.rows + row + r] = red[t][lane][r];
+}

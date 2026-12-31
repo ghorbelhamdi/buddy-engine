@@ -74,12 +74,14 @@ for s in norm router gate_up down gate_up_group down_group sum_group silu prep s
 own unpack m_unpack
 own unpack_down m_unpack -DDOWN
 own score f32_matvec
-own score_many f32_matvec -DNC=8 -DPROMPT
+own score_many m_score
+own jobs m_jobs
 # dense matrices of four and six bits: one token, or as many tokens and rows a workgroup as were fastest
 own dense4 m_dense -DBITS=4
 own dense6 m_dense -DBITS=6
 # few rows: more lanes a row, which are done sooner
 own dense4_few m_dense -DBITS=4 -DPARTS=4
 own dense6_few m_dense -DBITS=6 -DPARTS=2
+own dense4_four m_dense -DBITS=4 -DNC=4u -DNR=2u
 own dense4_many m_dense -DBITS=4 -DNC=8u -DNR=2u
 own dense6_many m_dense -DBITS=6 -DNC=4u -DNR=2u

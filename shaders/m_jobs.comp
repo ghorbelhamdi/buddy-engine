@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// The jobs of m_gate_up_group.comp for the experts of up to 8 tokens, whose places the router has found: an expert's place
+// and up to three of its routes each. Their number is the size of the dispatches that take them.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Rb { uint R[]; };         // m_router
+layout(set=0,binding=1,std430) writeonly buffer Jb { uvec4 JOBS[]; };
+layout(set=0,binding=2,std430) writeonly buffer Cb { uint SIZE[]; };     // three a dispatch
+layout(push_constant) uniform P { uint tokens; uint first; uint second; } p;   // which two dispatches
+shared uint expert[128];
+shared uint nth[128];        // how many earlier routes have the same expert
+shared uint number[128];     // of jobs before this one
+void main() {
+    uint i = gl_LocalInvocationID.x, n = p.tokens * 16u;
+    expert[i] = i < n ? R[i / 16u * 48u + 32u + i % 16u] : ~0u;
+    barrier();
+    uint mine = expert[i], count = 0u;
+    for (uint j = 0u; j < i; j++) count += uint(expert[j] == mine);
+    nth[i] = i < n ? count : 1u;
+    barrier();
+    uint before = 0u;
+    for (uint j = 0u; j < i; j++) before += uint(nth[j] % 3u == 0u);
+    if (i < n && nth[i] % 3u == 0u) {
+        uint second = ~0u, third = ~0u;
+        for (uint j = i + 1u; j < n; j++) if (expert[j] == mine) {
+            if (nth[j] == nth[i] + 1u) second = j;
+            else if (nth[j] == nth[i] + 2u) third = j;
+        }
+        JOBS[before] = uvec4(R[i / 16u * 48u + i % 16u], i, second, third);
+    }
+    if (i == 127u) {
+        uint all = before + uint(i < n && nth[i] % 3u == 0u);
+        SIZE[3u * p.first + 1u] = all;
+        SIZE[3u * p.second + 1u] = all;
+    }
+}
