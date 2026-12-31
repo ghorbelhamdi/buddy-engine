@@ -5,6 +5,8 @@
 //   gpu_mcpm FILE loss MIB...    < token ids, a text a line: mean loss, in so much memory for experts
 //   gpu_mcpm FILE steps          GPU time of the parts of a token's step
 //   gpu_mcpm FILE layers         < token ids: every half layer against the CPU, from the same states
+//   gpu_mcpm FILE whole          the model against itself: tokens one by one, a few and many together, with experts to
+//                                read, and with its keys and values taken out and put back
 #include "../src/mcpm/layers.hpp"
 #include <random>
 #include <sstream>
@@ -413,6 +415,82 @@ static void layers(const Weights& w) {
         }
     }
 }
+static void whole(const Weights& w) {
+    auto& s=w.sizes;
+    Device gpu;
+    Arena arena(gpu,w,SIZE_MAX,8,16);
+    arena.fill();
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,4096);
+    std::mt19937 rng(11);
+    std::vector<uint32_t> ids;
+    for(int i=0;i<1100;i++) ids.push_back(uint32_t(12+rng()%250));
+    const std::span<const uint32_t> all(ids);
+    constexpr size_t before=1015;            // (the next tokens cross into another block of 128, and another piece of the keys' memory)
+    const auto scores=[&](size_t i) {
+        const auto x=L.scores.as<float>().subspan(i*s.vocabulary,s.vocabulary);
+        return Vec(x.begin(),x.end());
+    };
+    const auto one_by_one=[&] {
+        Batch out;
+        for(size_t i=0;i<16;i++) {L.read(all.subspan(before+i,1)); out.push_back(scores(0));}
+        return out;
+    };
+    L.read(all.first(before),false);
+    const auto want=one_by_one();
+    require(!experts.halts,"halted with every expert in memory");
+    double worst=0;
+    for(uint32_t n=2;n<=8;n++) {
+        L.cut(before+3);
+        L.read_few(all.subspan(before+3,n));
+        for(size_t i=0;i<n;i++) worst=std::max(worst,difference(scores(i),want[3+i]));
+    }
+    L.cut(before);
+    std::ranges::fill(L.scores.as<float>(),0.f);
+    L.read(all.subspan(before,16));
+    const double together=difference(scores(0),want.back());
+    printf("2 to 8 tokens in one step: scores within %.2g of one by one; 16 together: %.2g\n",worst,together);
+    require(worst<.2 && together<.2,"the scores depend on how many tokens are read at once");
+
+    // keys and values out and in again
+    L.cut(before);
+    std::vector<uint8_t> kept;
+    L.each_part(before,[&](std::span<uint8_t> part) {kept.insert(kept.end(),part.begin(),part.end());});
+    L.cut(0);
+    L.hold(0);
+    L.hold(before);
+    size_t at=0;
+    L.each_part(before,[&](std::span<uint8_t> part) {std::copy_n(kept.begin()+long(at),part.size(),part.begin()); at+=part.size();});
+    L.length=before;
+    require(one_by_one()==want,"the keys and values are not the same after they were put back");
+
+    // less memory: the same bits
+    for(size_t places:{64,16}) {
+        if(places>=s.experts) continue;
+        arena.resize(places*(s.layers-s.first_expert_layer)*Arena::group_bytes/Arena::group);
+        L.cut(before);
+        const auto halts=experts.halts,misses=arena.misses;
+        require(one_by_one()==want,"a halted token is not the same");
+        printf("%zu places a layer: 16 tokens, %llu halts, %llu experts read: the same bits\n",arena.room(s.first_expert_layer),
+               (unsigned long long)(experts.halts-halts),(unsigned long long)(arena.misses-misses));
+        require(experts.halts>halts,"nothing halted: this tested nothing");
+        const auto few=uint32_t(std::min<size_t>(8,arena.room()/16));
+        if(few<2) continue;
+        Batch full;
+        for(bool less:{false,true}) {
+            if(!less) {arena.resize(SIZE_MAX); arena.fill();}
+            else arena.resize(places*(s.layers-s.first_expert_layer)*Arena::group_bytes/Arena::group);
+            L.cut(before);
+            const auto stops=experts.halts;
+            L.read_few(all.subspan(before,few));
+            if(!less) for(uint32_t i=0;i<few;i++) full.push_back(scores(i));
+            else for(uint32_t i=0;i<few;i++) require(scores(i)==full[i],"a halted step of a few tokens is not the same");
+            if(less) printf("%u tokens in one step, %llu halts: the same bits\n",few,(unsigned long long)(experts.halts-stops));
+        }
+    }
+    arena.resize(SIZE_MAX);
+    printf("MiniCPM5 on the GPU passed.\n");
+}
 static void steps(const Weights& w) {
     Device gpu;
     Arena arena(gpu,w,SIZE_MAX,8);
@@ -470,7 +548,7 @@ static void loss(const Weights& w,std::span<char*> budgets) {
 }
 int main(int argc,char** argv) try {
     setvbuf(stdout,nullptr,_IOLBF,0);
-    require(argc>=3,"usage: gpu_mcpm FILE check|time|steps|layers|loss MIB...");
+    require(argc>=3,"usage: gpu_mcpm FILE check|time|steps|layers|whole|loss MIB...");
     const Model m(std::vector<const char*>{argv[1]});
     const Weights w(m);
     const View what=argv[2];
@@ -478,6 +556,7 @@ int main(int argc,char** argv) try {
     else if(what=="time") time(w);
     else if(what=="layers") layers(w);
     else if(what=="steps") steps(w);
+    else if(what=="whole") whole(w);
     else if(what=="loss" && argc>3) loss(w,{argv+3,size_t(argc-3)});
     else throw std::runtime_error("unknown test");
 } catch(const std::exception& e) {

@@ -290,7 +290,7 @@ public:
     const size_t context;                    // most of them
 
     Layers(Device& g,const Weights& w,Experts& e,size_t longest):gpu(g),weights(w),size(w.sizes),experts(e),context(longest/grown*grown) {
-        require(size.width==width && size.heads==32 && size.key_heads==2 && size.head==128 && size.vocabulary%128==0
+        require(size.width==width && size.heads==32 && size.key_heads==2 && size.head==128 && size.vocabulary%256==0
                 && size.first_expert_layer==1 && size.shared_hidden==512 && size.dense==8192,"the GPU kernels are for MiniCPM5-15B's sizes");
         require(context>=grown,"too small a context");
         require(Experts::together*size.dense*2*4<=experts.parts.size,"too little room for the dense layer");
