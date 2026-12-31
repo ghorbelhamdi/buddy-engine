@@ -30,6 +30,7 @@ class Runner {
     std::unique_ptr<Experts> experts;
     std::unique_ptr<Layers> layers;
     std::vector<uint32_t> text;
+    size_t written=0;                        // tokens read one by one
 
     // The keys grow into memory that other programs have left; when that gets short, into the experts' own.
     void make_room(size_t tokens) {
@@ -71,6 +72,7 @@ public:
             ids=ids.subspan(part.size());
             make_room(text.size()+part.size());
             layers->read(part,score && ids.empty());
+            if(part.size()==1 && ++written%16==0) arena->balance();
             text.insert(text.end(),part.begin(),part.end());
             if(on_read) on_read(text.size());
         }

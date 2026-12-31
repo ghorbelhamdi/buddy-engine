@@ -24,7 +24,7 @@ struct Slot {static constexpr size_t blocks=4096,bytes=110*blocks;};
 class Arena {
 public:
     static constexpr uint32_t absent=UINT32_MAX;
-    static constexpr size_t group=8,group_bytes=3*group*Slot::bytes;
+    static constexpr size_t group=8,group_bytes=3*group*Slot::bytes,most_a_token=16;
 private:
     struct Layer {
         std::array<Device::Buffer,3> stacks;
@@ -32,6 +32,8 @@ private:
         std::vector<uint32_t> holds;         // by place
         std::vector<uint64_t> used;          // by expert: when it was last needed
         size_t room=0;                       // places with memory
+        // How often an expert was needed that had n others needed more lately, for n in eights; it fades.
+        std::vector<float> depths;
         std::array<VkCommandBuffer,2> unpack{};
     };
     struct Job {const Mapping* file; size_t offset; uint8_t* to;};   // a matrix
@@ -107,17 +109,17 @@ private:
         if(held!=absent) where(layer,held)=absent;
         held=absent;
     }
-    void add_group(size_t layer) {
+    void add_group(size_t layer,Device::Piece memory={}) {
         auto& l=at(layer);
         const auto g=size_t(std::find_if(l.groups.begin(),l.groups.end(),[](auto& p) {return !p.data;})-l.groups.begin());
-        auto& piece=l.groups.at(g)=gpu.piece(l.stacks[0],group_bytes);
+        auto& piece=l.groups.at(g)=memory.data?memory:gpu.piece(l.stacks[0],group_bytes);
         std::array<Device::Bind,3> b;
         for(size_t p=0;p<3;p++) b[p]={&l.stacks[p],g*group*Slot::bytes,group*Slot::bytes,piece.memory,p*group*Slot::bytes};
         gpu.bind(b);
         l.room+=group;
     }
-    // Gives back the group whose experts were needed least lately.
-    void drop_group(size_t layer) {
+    // Takes away the memory of the group whose experts were needed least lately.
+    Device::Piece drop_group(size_t layer) {
         auto& l=at(layer);
         size_t worst=0;
         uint64_t least=UINT64_MAX;
@@ -130,8 +132,8 @@ private:
         std::array<Device::Bind,3> b;
         for(size_t p=0;p<3;p++) b[p]={&l.stacks[p],worst*group*Slot::bytes,group*Slot::bytes,VK_NULL_HANDLE,0};
         gpu.bind(b);
-        gpu.free(l.groups[worst]);
         l.room-=group;
+        return std::exchange(l.groups[worst],{});
     }
     struct Load {uint32_t expert,place;};
     // These experts are on their way to the first landing places of this half of them.
@@ -252,6 +254,7 @@ public:
             l.groups.resize(groups);
             l.holds.assign(groups*group,absent);
             l.used.assign(experts,0);
+            l.depths.assign(groups+1,0);
         }
         raw=gpu.buffer(landing*3*Slot::bytes);
         moves=gpu.buffer(landing*8);
@@ -302,7 +305,10 @@ public:
     void resize(size_t bytes) {
         const size_t groups=std::clamp(bytes,least,all)/group_bytes,n=layers.size();
         auto target=[&](size_t i) {return (groups/n+(i<groups%n))*group;};
-        for(size_t i=0;i<n;i++) while(layers[i].room>target(i)) drop_group(first+i);
+        for(size_t i=0;i<n;i++) while(layers[i].room>target(i)) {
+            auto memory=drop_group(first+i);
+            gpu.free(memory);
+        }
         for(size_t i=0;i<n;i++) while(layers[i].room<target(i)) add_group(first+i);
     }
     // These experts of a layer, whichever others have to go. They are there once the command buffer it returns, if any,
@@ -310,10 +316,9 @@ public:
     // there may be no more than half of the landing places' number of them.
     VkCommandBuffer need(size_t layer,std::span<const uint32_t> ids,bool busy=false) {
         auto& l=at(layer);
-        ++now;
+        touch(layer,ids);
         std::vector<Load> loads;
         for(auto e:ids) {
-            l.used.at(e)=now;
             if(!holds(layer,e)) loads.push_back({e,0});
         }
         if(loads.empty()) return {};
@@ -352,8 +357,27 @@ public:
         }
     }
     void touch(size_t layer,std::span<const uint32_t> ids) {
+        auto& l=at(layer);
+        if(ids.size()<=most_a_token && l.room<experts) for(auto e:ids)
+            if(const auto when=l.used.at(e);when) ++l.depths[size_t(std::ranges::count_if(l.used,[&](auto u) {return u>when;}))/group];
         ++now;
-        for(auto e:ids) at(layer).used.at(e)=now;
+        for(auto e:ids) l.used.at(e)=now;
+    }
+    // Moves a group's memory from the layer that would miss it least to the one that would use it most, if that clearly
+    // pays: some layers of this model come back to the same experts far more than others. The GPU must be idle.
+    bool balance() {
+        size_t to=layers.size(),from=layers.size();
+        float gain=0,loss=INFINITY;
+        for(size_t i=0;i<layers.size();i++) {
+            auto& l=layers[i];
+            const size_t g=l.room/group;
+            if(l.room<experts && l.depths[g]>gain) {gain=l.depths[g]; to=i;}
+            if(g*group>least/layers.size()/group_bytes*group && l.depths[g-1]<loss) {loss=l.depths[g-1]; from=i;}
+        }
+        const bool pays=to<layers.size() && from<layers.size() && from!=to && gain>1.2f*loss+4;
+        if(pays) add_group(first+to,drop_group(first+from));
+        for(auto& l:layers) for(auto& d:l.depths) d*=0.9f;
+        return pays;
     }
     // A failed read leaves places with wrong bytes: nothing of the layer counts any more.
     void forget(size_t layer) {
