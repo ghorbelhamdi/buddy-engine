@@ -31,6 +31,7 @@ namespace spv {
 // copied or recorded again.
 class Layers {
 public:
+    static constexpr uint32_t most_few=Experts::few;
     static constexpr size_t together=Experts::together,grown=1024;   // tokens read at once; tokens a piece of the keys' memory holds
 private:
     friend struct LayersProbe;               // (tests/gpu_mcpm.cpp)
@@ -67,7 +68,6 @@ private:
     // How a step is recorded. `one`: for one token, with sizes that a router can clear. `prompt`: many tokens, no such
     // thing, as the CPU looks at the routes. `few`: up to 8 tokens, drafts among them, again with sizes that can be cleared.
     enum class Way {one,prompt,few};
-    static constexpr uint32_t most_few=Experts::few;
     struct Few {                             // the recorded steps for so many tokens
         std::vector<Counts> sizes;
         VkCommandBuffer whole{},finish{};

@@ -289,6 +289,7 @@ public:
 
     const Device::Buffer& stack(size_t layer,Part p) const {return layers.at(layer-first).stacks[size_t(p)];}
     size_t room(size_t layer) const {return std::min(layers.at(layer-first).room,experts);}
+    size_t room() const {return std::min(experts,std::ranges::min_element(layers,{},&Layer::room)->room);}   // of the layer that has least
     size_t bytes() const {
         size_t n=0;
         for(auto& l:layers) n+=l.room/group*group_bytes;

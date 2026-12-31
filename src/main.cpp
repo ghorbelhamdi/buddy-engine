@@ -118,17 +118,24 @@ static void run_mcpm(const Model& m,mcpm::Runner& runner,View cmd,std::span<char
     using Clock=std::chrono::steady_clock;
     auto since=[](Clock::time_point t) {return std::chrono::duration<double>(Clock::now()-t).count();};
     auto start=Clock::now();
-    auto next=mcpm::best(runner.read(ids));
+    Sampler greedily;
+    uint32_t last=mcpm::best(runner.read(ids));
     if(timings) std::cerr<<"prompt_tokens="<<ids.size()<<" seconds="<<since(start)<<" prompt_tps="<<double(ids.size())/since(start)<<'\n';
     start=Clock::now();
+    const auto halts=runner.routed().halts,misses=runner.memory().misses;
     uint32_t n=0;
-    while(!tok.ends_answer(next)) {
-        std::cout<<tok.piece(next)<<std::flush;
-        if(++n==limit) break;
-        next=mcpm::best(runner.read({&next,1}));
+    for(std::vector<uint32_t> next{last};n<limit;next=runner.next(last,greedily,limit-n,tok.turn_end())) {
+        bool done=false;
+        for(auto id:next) {
+            if((done=tok.ends_answer(id))) break;
+            std::cout<<tok.piece(id)<<std::flush;
+            last=id;
+            ++n;
+        }
+        if(done) break;
     }
-    if(timings) std::cerr<<"decode_steps="<<n<<" seconds="<<since(start)<<" decode_tps="<<n/since(start)<<" halts="<<runner.routed().halts
-                         <<" experts_read="<<runner.memory().misses<<" free_mib="<<(memory_available()>>20)<<'\n';
+    if(timings) std::cerr<<"decode_steps="<<n<<" seconds="<<since(start)<<" decode_tps="<<n/since(start)<<" halts="<<runner.routed().halts-halts
+                         <<" experts_read="<<runner.memory().misses-misses<<" proposed="<<runner.proposed<<" accepted="<<runner.accepted<<" free_mib="<<(memory_available()>>20)<<'\n';
 }
 #endif
 int main(int argc, char** argv) try {

@@ -3,6 +3,7 @@
 #include "layers.hpp"
 #include "../sample.hpp"
 #include "../prefix.hpp"
+#include "../lookup.hpp"
 #include <fstream>
 
 namespace buddy::mcpm {
@@ -32,6 +33,10 @@ class Runner {
     std::unique_ptr<Layers> layers;
     std::vector<uint32_t> text;
     size_t reading=0;                        // tokens of the part that is being read
+    Lookup lookup;
+    bool missed=false;                       // the last step's drafts were not all right
+    const bool looking=[] {const char* v=std::getenv("BUDDY_LOOKUP"); return v && View(v)=="1";}();
+    static constexpr size_t drafts=Layers::most_few-1;
     size_t written=0;                        // tokens read one by one
 
     // The keys grow into memory that other programs have left; when that gets short, into the experts' own.
@@ -84,12 +89,35 @@ public:
             text.insert(text.end(),part.begin(),part.end());
             if(on_read) on_read(text.size());
         }
-        return layers->scores.as<float>();
+        return layers->scores.as<float>().first(layers->scores.size/sizeof(float)/Layers::most_few);
     }
     // The next tokens after `last`, which was drawn already but not read: at least one, at most `most`, none after `stop`.
+    // Where the text repeats itself, what followed last time is read along and kept as far as the model draws it too.
     std::vector<uint32_t> next(uint32_t last,Sampler& sampler,size_t most,uint32_t stop) {
-        (void)most; (void)stop;
-        return {sampler.pick(read({&last,1}))};
+        std::vector<uint32_t> step{last},out;
+        if(looking && !missed && most>1) {
+            lookup.follow(text,last);
+            // (each token may need 16 experts of its own at once)
+            const size_t room=std::min({drafts,most-1,arena->room()/Arena::most_a_token-1,context-text.size()-1});
+            for(auto id:lookup.propose(room,stop)) step.push_back(id);
+        }
+        missed=false;
+        if(step.size()==1) return {sampler.pick(read(step))};
+        if(poll) poll();
+        make_room(text.size()+step.size());
+        layers->read_few(step);
+        text.insert(text.end(),step.begin(),step.end());
+        struct Scores {
+            std::span<const float> all;
+            size_t each;
+            std::span<const float> operator[](size_t i) const {return all.subspan(i*each,each);}
+        } scores{layers->scores.as<float>(),layers->scores.size/sizeof(float)/Layers::most_few};
+        const size_t guessed=step.size()-1,kept=choose(sampler,scores,std::span(step).subspan(1),stop,out);
+        cut(text.size()-(guessed-kept));
+        proposed+=guessed;
+        accepted+=kept;
+        missed=kept<guessed;
+        return out;
     }
 
     // A text's start on storage: the tokens, their keys and values (28 KiB a token). The header is the one of all saved
