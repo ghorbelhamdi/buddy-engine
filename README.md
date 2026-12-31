@@ -1,6 +1,6 @@
 # Buddy Engine
 
-Runs **Qwen4-35B-A3B on an Android phone**, offline. It is the engine behind Qwen4 in
+Runs **Qwen4-35B-A3B on an Android phone**, offline, and also [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b). It is the engine behind Qwen4 in
 [Buddy](https://github.com/ghorbelhamdi/buddy-android), an open-source app whose AI agents use your phone for you.
 
 The model's files are 31 GB. The engine keeps 6 to 7 GB of it in memory and reads the rest from storage when a token
@@ -94,6 +94,38 @@ It answers one request at a time, text only, and always picks the likeliest toke
 A streamed tool call comes whole, once it is complete. What the model writes of it comes before that in comment lines, which
 clients skip: `: call ID "text"`, for a call that will be `call_ID_0`.
 The window is 32,768 tokens.
+
+## MiniCPM5-15B-A2.5B
+
+The engine also runs [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B), from the 3-bit file its makers
+[publish for phones](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF) (6.8 GB, experts in Q3_K, everything else in Q4_K and Q6_K). No second file and no conversion:
+
+```sh
+OPTS="--gpu-layers --thermal --cache-mib 1800 --cache-max-mib 5568"
+build/buddy-engine $OPTS --shards 1 MODEL.gguf generate 64 '<s><|im_start|>user
+Hello<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+'
+BUDDY_ENGINE_KEY=choose-a-key build/buddy-engine $OPTS --shards 1 MODEL.gguf serve 8080 minicpm5
+```
+
+All of it runs on the GPU, the choice of the experts included. With 5,568 MiB for them, all 4,320 experts are in memory; with
+less, the missing ones are read when they are needed. About 1,200 MiB come on top. On the phone above, all in short runs
+that started cool, with a prompt of 1,069 tokens:
+
+| Memory for experts | Reading | Writing |
+|---|---|---|
+| 5,568 MiB (all) | 195 tokens/s | 32 to 34 tokens/s |
+| 4,000 MiB | 144 | 17 |
+| 3,350 MiB | 130 | 13 |
+
+Text that repeats what is already there (a file with small changes, for example) is written faster with `BUDDY_LOOKUP=1`: 75
+instead of 33 tokens/s in one test. In a long answer the phone gets warm, and `--thermal` pauses the engine now and then.
+`--mtp` and `--gguf-dot` change nothing for this model.
 
 ## Options
 

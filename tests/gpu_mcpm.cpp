@@ -380,25 +380,29 @@ static void layers(const Weights& w) {
             }
         };
         Batch before;
-        for(auto id:ids) before.push_back(row(w.at("token_embd.weight"),id));
-        std::vector<double> error[2][2];
-        const size_t n=ids.size();
-        require(n>1 && n<=Layers::together,"2 to 512 tokens");
+        std::vector<double> error[2][2],late;
+        require(ids.size()>1 && ids.size()<L.context,"2 to 4095 tokens");
         r.on_state=[&](size_t l,bool rest,Batch& x) {
+            const size_t base=r.sequence.length,n=x.size();   // (it reads 512 at a time)
+            if(!l && !rest) {
+                before.clear();
+                for(size_t t=0;t<n;t++) before.push_back(row(w.at("token_embd.weight"),ids[base+t]));
+            }
             auto states=LayersProbe::states(L);
             auto put=[&](size_t t,size_t to) {std::ranges::copy(before[t],states.begin()+long(to*s.width));};
             auto compare=[&](size_t t,size_t at,bool one) {
                 // (of what the half layer adds: the state itself is much larger)
                 Vec gives(s.width),want(s.width);
                 for(size_t i=0;i<s.width;i++) {gives[i]=states[at*s.width+i]-before[t][i]; want[i]=x[t][i]-before[t][i];}
-                error[rest][one].push_back(difference(gives,want)); if(getenv("DBG") && l<3 && (t<12 || t%16==0)) printf("l%zu rest%d one%d t%zu %.2g\n",l,rest,one,t,error[rest][one].back());
+                error[rest][one].push_back(difference(gives,want));
+                if(!rest && base+t>=1024) late.push_back(error[rest][one].back());
             };
-            L.length=0;
+            L.length=base;
             for(size_t t=0;t<n;t++) put(t,t);
             LayersProbe::half(L,l,rest,uint32_t(n));
             for(size_t t=0;t<n;t++) compare(t,t,false);
             for(size_t t=0;t<n;t+=std::max<size_t>(1,n/8)) {
-                L.length=t;
+                L.length=base+t;
                 put(t,0);
                 LayersProbe::half(L,l,rest,1);
                 compare(t,0,true);
@@ -409,7 +413,11 @@ static void layers(const Weights& w) {
         for(int rest:{0,1}) for(int one:{0,1}) {
             auto& e=error[rest][one];
             std::ranges::sort(e);
-            printf("%zu tokens, %s, %s: %zu states, median error %.2g, 99%% below %.2g, worst %.2g\n",n,rest?"feed-forward":"attention   ",one?"one by one":"together  ",
+            if(!rest && !one && !late.empty()) {
+                std::ranges::sort(late);
+                printf("attention from token 1024 on: median error %.2g, worst %.2g\n",late[late.size()/2],late.back());
+            }
+            printf("%zu tokens, %s, %s: %zu states, median error %.2g, 99%% below %.2g, worst %.2g\n",ids.size(),rest?"feed-forward":"attention   ",one?"one by one":"together  ",
                    e.size(),e[e.size()/2],e[e.size()*99/100],e.back());
             require(e[e.size()/2]<2e-3 && e[e.size()*9/10]<2e-2,"a half layer on the GPU is wrong");
         }
