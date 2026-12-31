@@ -103,7 +103,9 @@ static std::unique_ptr<mcpm::Runner> open_runner(const mcpm::Weights& weights,si
              <<(a.bytes()>>20)<<" MiB, ready in "<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<" s\n";
     return runner;
 }
-static void run_mcpm(const Model& m,mcpm::Runner& runner,View cmd,std::span<char*> args,bool timings) {
+static void run_mcpm(const Model& m,mcpm::Runner& runner,View cmd,std::span<char*> args,bool timings,bool adaptive) {
+    thermal::Scheduler scheduler(false,false);
+    if(adaptive) runner.poll=[&] {scheduler.poll();};
     auto write=[](std::span<const float> scores) {
         std::cout.write(reinterpret_cast<const char*>(scores.data()),std::streamsize(scores.size_bytes())).flush();
     };
@@ -221,7 +223,7 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("serve requires a SERVER=1 build");
 #endif
             }
-            run_mcpm(m,*runner,cmd,{argv+4,size_t(argc-4)},timings);
+            run_mcpm(m,*runner,cmd,{argv+4,size_t(argc-4)},timings,adaptive);
             return 0;
 #else
             throw std::runtime_error("--gpu-layers needs a VULKAN=1 build");

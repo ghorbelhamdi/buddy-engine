@@ -178,7 +178,7 @@ private:
         // those in memory first: nothing is read that is there
         std::vector<uint32_t> order;
         for(uint32_t e=0;e<size.experts;e++) if(count[e]) order.push_back(e);
-        std::ranges::stable_partition(order,[&](uint32_t e) {return arena.holds(l,e);});
+        std::ranges::sort(order,{},[&](uint32_t e) {return std::pair(!arena.holds(l,e),count[e]);});   // (and of these the most used last)
         for(size_t from=0;from<order.size();) {
             const auto part=std::span(order).subspan(from,std::min(arena.room(l),order.size()-from));
             if(const auto moved=arena.need(l,part)) before.push_back(moved);

@@ -317,6 +317,7 @@ public:
     // there may be no more than half of the landing places' number of them.
     VkCommandBuffer need(size_t layer,std::span<const uint32_t> ids,bool busy=false) {
         auto& l=at(layer);
+        const auto before=now;
         touch(layer,ids);
         std::vector<Load> loads;
         for(auto e:ids) {
@@ -329,7 +330,7 @@ public:
         for(uint32_t p=0;p<l.holds.size();p++) if(l.groups[p/group].data) {
             const auto e=l.holds[p];
             if(e==absent) free.emplace_back(0,p);
-            else if(l.used[e]!=now) free.emplace_back(l.used[e]+1,p);
+            else if(l.used[e]<=before) free.emplace_back(l.used[e]+1,p);
         }
         require(loads.size()<=free.size(),"more experts needed at once than the layer has room for");
         std::ranges::partial_sort(free,free.begin()+long(loads.size()));
@@ -357,12 +358,12 @@ public:
             }
         }
     }
+    // These were needed, the last ones most: they stay longest.
     void touch(size_t layer,std::span<const uint32_t> ids) {
         auto& l=at(layer);
         if(ids.size()<=most_a_token && l.room<experts) for(auto e:ids)
             if(const auto when=l.used.at(e);when) ++l.depths[size_t(std::ranges::count_if(l.used,[&](auto u) {return u>when;}))/group];
-        ++now;
-        for(auto e:ids) l.used.at(e)=now;
+        for(auto e:ids) l.used.at(e)=++now;
     }
     // Moves a group's memory from the layer that would miss it least to the one that would use it most, if that clearly
     // pays: some layers of this model come back to the same experts far more than others. The GPU must be idle.

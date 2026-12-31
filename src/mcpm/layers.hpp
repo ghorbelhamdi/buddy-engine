@@ -118,9 +118,16 @@ private:
         gpu.barrier(c);
         // As many tokens at once as the room for the blocks' sums is enough for.
         const auto blocks=way==Way::prompt?uint32_t((length+tokens-1)/128+1):1;
-        const auto most=way==Way::prompt?uint32_t(experts.parts.size/(size.heads*blocks*132*4)):tokens;
-        for(uint32_t first=0;first<tokens;first+=most) {
+        // And in a long text a submission ends after about a tenth of a second, so that the screen can draw in between.
+        constexpr uint32_t at_once=40000;                    // tokens times blocks, 2.4 us each
+        const auto most=way==Way::prompt?std::min(uint32_t(experts.parts.size/(size.heads*blocks*132*4)),std::max(1u,at_once/blocks)):tokens;
+        for(uint32_t first=0,work=0;first<tokens;first+=most) {
             const auto n=std::min(tokens-first,most);
+            if(way==Way::prompt && (work+=n*blocks)>at_once) {
+                experts.finish();
+                gpu.restart(c);
+                work=n*blocks;
+            }
             gpu.use(c,split,a.to_split);
             gpu.push(c,split,first);
             if(way==Way::few) gpu.dispatch(c,experts.counts_now,0);      // (the first size is its own: see steps_for)
