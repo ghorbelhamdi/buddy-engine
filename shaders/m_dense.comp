@@ -23,7 +23,15 @@
 #ifndef PARTS
 #define PARTS 1          // lanes a row: they share its blocks
 #endif
+#ifdef HALVES            // two workgroups for the 128 lanes, which spreads small matrices over more of the GPU's cores
+layout(local_size_x=64) in;
+#define LANE (gl_LocalInvocationID.x + 64u * (gl_WorkGroupID.x & 1u))
+#define SIDE (gl_WorkGroupID.x / 2u)
+#else
 layout(local_size_x=PARTS*128) in;
+#define LANE (gl_LocalInvocationID.x % ROWS)
+#define SIDE gl_WorkGroupID.x
+#endif
 layout(set=0,binding=0,std430) readonly buffer Wb { uvec4 W[]; };
 layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };   // [token][blocks][16]
 layout(set=0,binding=2,std430) readonly buffer XSb { vec4 XS[]; };  // [token][blocks][8]: a scale for 32 inputs
@@ -37,16 +45,16 @@ int dots(ivec4 a, ivec4 b, int sum) {
 #define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
 #define EVERY(r) [[unroll]] for (uint r = 0u; r < NR; r++)
 #if PARTS > 1
-shared float red[PARTS * ROWS];   // (one row and token a lane)
+shared float red[NC][PARTS * ROWS];   // (one row a lane: NR 1)
 #endif
 void main() {
-    uint lane = gl_LocalInvocationID.x % ROWS, part = gl_LocalInvocationID.x / ROWS, token = gl_WorkGroupID.y * NC, x[NC];
+    uint lane = LANE, part = gl_LocalInvocationID.x / ROWS, token = gl_WorkGroupID.y * NC, x[NC];
     float sum[NR][NC];
     // (places past the last token repeat it and are not written: with `add` it would count twice)
     EACH(t) { x[t] = min(token + t, p.tokens - 1u) * p.blocks; EVERY(r) sum[r][t] = 0.0; }
     uint base[NR];
 #if BITS == 4
-    EVERY(r) base[r] = (gl_WorkGroupID.x * NR + r) * p.blocks * 9u * ROWS + lane;
+    EVERY(r) base[r] = (SIDE * NR + r) * p.blocks * 9u * ROWS + lane;
     for (uint b = part; b < p.blocks; b += uint(PARTS)) {
         uvec4 head[NR];
         vec2 dm[NR];
@@ -72,7 +80,7 @@ void main() {
     }
 #else
     uint stride = p.blocks * 13u + (p.blocks + 7u) / 8u;
-    EVERY(r) base[r] = (gl_WorkGroupID.x * NR + r) * stride * ROWS + lane;
+    EVERY(r) base[r] = (SIDE * NR + r) * stride * ROWS + lane;
     for (uint b = part; b < p.blocks; b += uint(PARTS)) {
         float d[NR];
         ivec4 scales[NR];
@@ -98,13 +106,13 @@ void main() {
     }
 #endif
 #if PARTS > 1
-    red[gl_LocalInvocationID.x] = sum[0][0];
+    EACH(t) red[t][gl_LocalInvocationID.x] = sum[0][t];
     barrier();
     if (part != 0u) return;
-    [[unroll]] for (uint i = 1u; i < uint(PARTS); i++) sum[0][0] += red[i * ROWS + lane];
+    [[unroll]] for (uint i = 1u; i < uint(PARTS); i++) EACH(t) sum[0][t] += red[t][i * ROWS + lane];
 #endif
     EACH(t) EVERY(r) {
-        uint at = p.first + (token + t) * p.stride + (gl_WorkGroupID.x * NR + r) * ROWS + lane;
+        uint at = p.first + (token + t) * p.stride + (SIDE * NR + r) * ROWS + lane;
         if (token + t < p.tokens) Y[at] = p.add != 0u ? Y[at] + sum[r][t] : sum[r][t];
     }
 }

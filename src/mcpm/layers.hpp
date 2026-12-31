@@ -13,7 +13,10 @@ namespace spv {
 #include "spv_m_dense6.inc"
 #include "spv_m_dense4_few.inc"
 #include "spv_m_dense6_few.inc"
-#include "spv_m_dense4_four.inc"
+#include "spv_m_dense4_two.inc"
+#include "spv_m_dense4_three.inc"
+#include "spv_m_dense4_four_few.inc"
+#include "spv_m_dense6_four_few.inc"
 #include "spv_m_dense4_many.inc"
 #include "spv_m_dense6_many.inc"
 }
@@ -49,8 +52,10 @@ private:
     const Weights& weights;
     const Sizes& size;
     Experts& experts;
-    // [six bits][one token; one and few rows; many, 8 of them or, with six bits, 4 a workgroup; up to 4]
-    Device::Kernel dense[2][4],prep,split,merge,silu;
+    // By [six bits]. For one token, and the same for a matrix of few rows; for a few tokens, 2 or 3 of them a workgroup, or
+    // 4 for few rows; for many, 8 a workgroup, with six bits 4.
+    enum Kind {single,single_short,two,three,four_short,many_tokens,kinds};
+    Device::Kernel dense[2][kinds],prep,split,merge,silu;
     Device::Buffer at,turn,queries,gates,new_keys,new_values,halves,o,os,ol,s,ss,sl,output_norm;
     std::vector<Layer> layers;
     Dense output;
@@ -85,11 +90,14 @@ private:
     }
     void times(VkCommandBuffer c,const Dense& d,Way way,uint32_t tokens,bool add=false,uint32_t first=0,uint32_t stride=0) {
         const auto& m=d.matrix;
-        const bool four=m.six || tokens<=4;
-        const auto& kernel=dense[m.six][way==Way::one?m.rows==512 || (m.six && m.rows==256):four && !m.six?3:2];
+        const bool small=m.rows==512 || (m.six && m.rows==256);
+        const auto kind=way==Way::one?small?single_short:single:way==Way::prompt?many_tokens:small?four_short:m.six?many_tokens:tokens<=6?two:three;
+        const auto& kernel=dense[m.six][kind];
         gpu.use(c,kernel,d.to);
         gpu.push(c,kernel,DensePush{m.rows,m.blocks,add,first,stride,tokens});
-        go(c,way,d.size,m.rows/256,(tokens+(four?3:7))/(four?4:8));      // (the kernels take 256 rows a workgroup)
+        // (as in the shaders: rows and tokens a workgroup)
+        const uint32_t rows=kind==many_tokens?256:128,together=kind==two?2:kind==three?3:kind==many_tokens && !m.six?8:4;
+        go(c,way,d.size,m.rows/rows,(tokens+together-1)/together);
     }
     void normed(VkCommandBuffer c,VkDescriptorSet set,Way way,uint32_t tokens) {
         gpu.use(c,experts.norm,set);
@@ -289,13 +297,16 @@ public:
                 && size.first_expert_layer==1 && size.shared_hidden==512 && size.dense==8192,"the GPU kernels are for MiniCPM5-15B's sizes");
         require(context>=grown,"too small a context");
         require(Experts::together*size.dense*2*4<=experts.parts.size,"too little room for the dense layer");
-        dense[0][0]=gpu.kernel(spv::spv_m_dense4,5,24);
-        dense[1][0]=gpu.kernel(spv::spv_m_dense6,5,24);
-        dense[0][1]=gpu.kernel(spv::spv_m_dense4_few,5,24);
-        dense[1][1]=gpu.kernel(spv::spv_m_dense6_few,5,24);
-        dense[0][2]=gpu.kernel(spv::spv_m_dense4_many,5,24);
-        dense[1][2]=gpu.kernel(spv::spv_m_dense6_many,5,24);
-        dense[0][3]=gpu.kernel(spv::spv_m_dense4_four,5,24);
+        dense[0][single]=gpu.kernel(spv::spv_m_dense4,5,24);
+        dense[1][single]=gpu.kernel(spv::spv_m_dense6,5,24);
+        dense[0][single_short]=gpu.kernel(spv::spv_m_dense4_few,5,24);
+        dense[1][single_short]=gpu.kernel(spv::spv_m_dense6_few,5,24);
+        dense[0][two]=gpu.kernel(spv::spv_m_dense4_two,5,24);
+        dense[0][three]=gpu.kernel(spv::spv_m_dense4_three,5,24);
+        dense[1][many_tokens]=gpu.kernel(spv::spv_m_dense6_many,5,24);
+        dense[0][four_short]=gpu.kernel(spv::spv_m_dense4_four_few,5,24);
+        dense[1][four_short]=gpu.kernel(spv::spv_m_dense6_four_few,5,24);
+        dense[0][many_tokens]=gpu.kernel(spv::spv_m_dense4_many,5,24);
         prep=gpu.kernel(spv::spv_m_prep,8,0);
         split=gpu.kernel(spv::spv_m_split,5,4);
         merge=gpu.kernel(spv::spv_m_merge,6,4);
@@ -325,7 +336,7 @@ public:
         const auto matrix=[&](const Tensor& t,Step step,std::array<const Device::Buffer*,3> x,const Device::Buffer& y) {
             Dense d{Matrix(gpu,t),{},step};
             require(experts.counts[step][0]*128==d.matrix.rows,"a matrix has an unexpected size");
-            d.to=gpu.set(dense[d.matrix.six][0],{&d.matrix.data,x[0],x[1],x[2],&y});
+            d.to=gpu.set(dense[d.matrix.six][single],{&d.matrix.data,x[0],x[1],x[2],&y});
             weight_bytes+=d.matrix.data.size;
             return d;
         };
