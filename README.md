@@ -114,14 +114,18 @@ BUDDY_ENGINE_KEY=choose-a-key build/buddy-engine $OPTS --shards 1 MODEL.gguf ser
 ```
 
 All of it runs on the GPU, the choice of the experts included. With 5,568 MiB for them, all 4,320 experts are in memory; with
-less, the missing ones are read when they are needed. About 1,200 MiB come on top. On the phone above, all in short runs
+less, the missing ones are read when they are needed. About 1,300 MiB come on top. On the phone above, all in short runs
 that started cool, with a prompt of 1,069 tokens:
 
 | Memory for experts | Reading | Writing |
 |---|---|---|
-| 5,568 MiB (all) | 195 tokens/s | 32 to 34 tokens/s |
-| 4,000 MiB | 144 | 17 |
-| 3,350 MiB | 130 | 13 |
+| 5,568 MiB (all) | 195 tokens/s | 34 to 36 tokens/s |
+| 4,000 MiB | 166 | 25 |
+| 3,350 MiB | 150 | 22 |
+
+While writing, an expert that is in memory is taken in place of a missing one that is only a little better, and the missing one
+is read in the background for the next tokens. 60 test questions were answered as well as without it (57 and 56 right);
+`--exact-experts` turns it off.
 
 Text that repeats what is already there (a file with small changes, for example) is written faster with `BUDDY_LOOKUP=1`: 75
 instead of 33 tokens/s in one test. In a long answer the phone gets warm, and `--thermal` pauses the engine now and then.
