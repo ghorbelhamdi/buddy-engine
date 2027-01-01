@@ -11,7 +11,7 @@ layout(set=0,binding=0,std430) readonly buffer Sb { float S[]; };        // [tok
 layout(set=0,binding=1,std430) readonly buffer Bb { float BIAS[]; };     // [layer][expert], without the layer's mean
 layout(set=0,binding=2,std430) readonly buffer Lb { uint PLACE[]; };     // [layer][expert]
 layout(set=0,binding=3,std430) writeonly buffer Rb { uint R[]; };        // [token] places 0..15, weights 16..31, experts 32..47
-layout(set=0,binding=4,std430) buffer Hb { uint HALT; float FAVOUR; float WEIGHTY; uint WANTED[]; };   // layer + 1, 0: none; [layer][rank], the first token's
+layout(set=0,binding=4,std430) buffer Hb { uint HALT; float FAVOUR; uint WANTED[]; };   // layer + 1, 0: none; [layer][rank], the first token's
 layout(set=0,binding=5,std430) writeonly buffer Cb { uint SIZE[]; };     // three a dispatch
 layout(push_constant) uniform P { uint layer; uint experts; float scale; uint sizes; } p;   // sizes: how many to clear, 0: never halt
 shared float share[256];
@@ -28,7 +28,7 @@ void main() {
         share[e] = 1.0 / (1.0 + exp(-S[t * p.experts + e]));
         own = share[e] + BIAS[base + e];
         here = PLACE[base + e] != 0xffffffffu;
-        mine = here || share[e] > WEIGHTY ? own + favour : own;
+        mine = here ? own + favour : own;
     }
     keys[e / 4u][e % 4u] = mine;
     fair[e / 4u][e % 4u] = own;

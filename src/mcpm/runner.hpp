@@ -50,14 +50,17 @@ class Runner {
     }
 public:
     static constexpr size_t floor=size_t(1200)<<20;    // memory that stays free while a text grows
-    static constexpr size_t beside=size_t(1200)<<20;   // what this takes beside the experts, with a text of 4,096 tokens
+    static constexpr size_t beside=size_t(1300)<<20;   // what this takes beside the experts, with a text of 4,096 tokens
     static constexpr size_t context=32768;
     size_t proposed=0,accepted=0;            // drafts
     std::function<void()> poll;              // asked before every token and between a prompt's layers; it may throw: the text stays as it was
     std::function<void(size_t)> on_read;     // tokens of the text read so far, also within a part of a prompt
 
-    // storage: a folder for what makes the next start faster; empty: none
-    Runner(const Weights& w,size_t bytes,size_t readers,const std::string& storage={}):gpu(storage.empty()?storage:storage+"/minicpm5-kernels.bin") {
+    // How far an expert may be behind a missing one and still be taken in its place while writing (Experts::favour). With
+    // room for 93 of 160 experts a layer 0.4 leaves one halt a token of twelve.
+    static constexpr float favour=0.4f;
+    // storage: a folder for what makes the next start faster; empty: none. exact: never another expert than the model's choice
+    Runner(const Weights& w,size_t bytes,size_t readers,const std::string& storage={},bool exact=false):gpu(storage.empty()?storage:storage+"/minicpm5-kernels.bin") {
         arena=std::make_unique<Arena>(gpu,w,std::max(bytes,Arena::smallest(w.sizes)),readers);
         experts=std::make_unique<Experts>(gpu,w,*arena);
         layers=std::make_unique<Layers>(gpu,w,*experts,context);
@@ -65,6 +68,7 @@ public:
             if(on_read) on_read(text.size()+reading*layer/n);
             if(poll) poll();
         };
+        experts->favour(exact?0:favour);
         gpu.keep_compiled();
         arena->fill();
     }

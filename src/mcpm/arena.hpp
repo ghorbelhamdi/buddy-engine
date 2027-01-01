@@ -253,7 +253,6 @@ public:
     Device::Buffer places;                   // [layer * experts + expert]: where the expert is
     uint64_t misses=0;                       // experts read because a token needed them
     double seconds=0;                        // and the time that took
-    size_t most_later=later;
     uint64_t landed=0;                       // experts read while the GPU computed
     double waited=0;                         // and the time it had to wait for them
     const size_t least,all;                  // room in bytes: for the smallest arena that works, for every expert
@@ -383,7 +382,7 @@ public:
         pending_later.clear();
         std::vector<size_t> of(layers.size(),0);
         for(const auto& [layer,e]:list) {
-            if(wishes.size()==most_later) break;
+            if(wishes.size()==later) break;
             if(holds(layer,e) || of[layer-first]==later_a_layer) continue;
             std::array<Job,3> three;
             for(auto p:{Part::gate,Part::up,Part::down}) {

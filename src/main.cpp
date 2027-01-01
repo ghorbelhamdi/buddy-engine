@@ -89,7 +89,7 @@ static void run_slowly(const Model& m,const mcpm::Weights& weights,View cmd,std:
 #ifdef BUDDY_VULKAN
 // MiniCPM5 on the GPU. The experts take the memory between least and most that is free beside the rest of the engine and
 // what other apps need; least alone is taken as it is.
-static std::unique_ptr<mcpm::Runner> open_runner(const mcpm::Weights& weights,size_t least,size_t most,size_t readers) {
+static std::unique_ptr<mcpm::Runner> open_runner(const mcpm::Weights& weights,size_t least,size_t most,size_t readers,bool exact) {
     const auto start=std::chrono::steady_clock::now();
     if(most>least) {
         const size_t beside=mcpm::Runner::beside+(size_t(1600)<<20),free=memory_available();
@@ -97,7 +97,7 @@ static std::unique_ptr<mcpm::Runner> open_runner(const mcpm::Weights& weights,si
         std::cerr<<"expert memory: "<<(least>>20)<<" MiB ("<<(free>>20)<<" MiB of memory available)\n";
     }
     const char* storage=std::getenv("BUDDY_SYSTEM_CACHE_DIR");   // (the folder of the saved system prompts, private to the app)
-    auto runner=std::make_unique<mcpm::Runner>(weights,least,readers,storage?storage:"");
+    auto runner=std::make_unique<mcpm::Runner>(weights,least,readers,storage?storage:"",exact);
     auto& a=runner->memory();
     std::cerr<<"MiniCPM5 on "<<runner->device()<<": "<<a.room(weights.sizes.first_expert_layer)<<" of "<<weights.sizes.experts<<" experts a layer, "
              <<(a.bytes()>>20)<<" MiB, ready in "<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<" s\n";
@@ -153,7 +153,7 @@ int main(int argc, char** argv) try {
     bool use_npu=false;
     size_t budget=0,budget_max=0, readers=4, prefetch=0;
     const char* saved=nullptr;
-    bool adaptive=false,direct=true,vulkan=false,gpu_experts=false,gpu_layers=false,gpu_output=false,parallel_experts=false,timings=false,profile=false,mtp=false,round=false;
+    bool adaptive=false,direct=true,vulkan=false,gpu_experts=false, exact_experts=false,gpu_layers=false,gpu_output=false,parallel_experts=false,timings=false,profile=false,mtp=false,round=false;
     while(argc>=2) {
         View flag=argv[1];
         if(flag=="--prefix-state") {
@@ -175,6 +175,7 @@ int main(int argc, char** argv) try {
         if(flag=="--vulkan-cache") { vulkan=true; --argc; ++argv; continue; }
         if(flag=="--gpu-experts") { gpu_experts=true; --argc; ++argv; continue; }
         if(flag=="--gpu-layers") { gpu_experts=gpu_layers=true; --argc; ++argv; continue; }
+        if(flag=="--exact-experts") { exact_experts=true; --argc; ++argv; continue; }
         if(flag=="--buffered") { direct=false; --argc; ++argv; continue; }
         if(flag!="--cache-mib" && flag!="--cache-max-mib" && flag!="--readers" && flag!="--prefetch") break;
         require(argc>=3,"expected cache option value");
@@ -209,7 +210,7 @@ int main(int argc, char** argv) try {
             require(budget && !round && !saved && !use_npu && !gpu_output && !overlay,"MiniCPM5 on the GPU takes --gpu-layers, --cache-mib, --cache-max-mib, --readers, --thermal and --timings");
             gguf_dot::enabled=false;
             if(serving) require(argc==5 || argc==6,"serve PORT [MODEL_ALIAS]");
-            const auto runner=open_runner(weights,budget,budget_max,readers);
+            const auto runner=open_runner(weights,budget,budget_max,readers,exact_experts || cmd=="forward" || cmd=="batch");
             if(serving) {
 #ifdef BUDDY_SERVER
                 const auto port=number(argv[4]);

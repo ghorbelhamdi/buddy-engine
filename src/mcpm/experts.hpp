@@ -26,8 +26,6 @@ namespace spv {
 // are there, writes the places the router could not find, and submits the rest.
 // Many tokens: the CPU sorts the routes by expert after the router, so that an expert is read once for all its tokens.
 // With less room than experts it goes through them in parts.
-inline std::array<double,4> profile{};
-inline double tick_now() {return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 class Experts {
 public:
     static constexpr size_t together=512,few=8;   // most tokens at once; in one submission
@@ -100,14 +98,13 @@ private:
     void note(size_t l,size_t token) {
         std::array<uint32_t,256> counts{};
         for(auto e:chosen(l,token)) counts.at(e)=1;
-        if(!token && favour()>0) for(auto e:halt.as<uint32_t>().subspan(3+l*used,used)) if(e<size.experts) counts[e]=1;
+        if(!token && favour()>0) for(auto e:halt.as<uint32_t>().subspan(2+l*used,used)) if(e<size.experts) counts[e]=1;
         arena.note(l,std::span(counts).first(size.experts),1);
     }
     // The missing experts the routers wanted most, by rank: read while the next token is computed.
     void wish() {
-        static const bool off=std::getenv("NOWISH");
-        if(!(favour()>0) || off) return;
-        const auto wanted=halt.as<uint32_t>().subspan(3);
+        if(!(favour()>0)) return;
+        const auto wanted=halt.as<uint32_t>().subspan(2);
         list.clear();
         for(size_t k=0;k<used;k++) for(size_t l=first;l<size.layers;l++)
             if(const auto e=wanted[l*used+k];e<size.experts && !arena.holds(l,e)) list.emplace_back(l,e);
@@ -119,16 +116,11 @@ private:
     template<class Early,class Rest> void run(std::span<const VkCommandBuffer> all,size_t from,size_t to,Early&& early,Rest&& rest) {
         restore();
         std::vector<VkCommandBuffer> now;
-        const double t0=tick_now();
         arena.land(now);
         now.insert(now.end(),all.begin(),all.end());
-        const double t1=tick_now();
         gpu.submit(now);
         arena.wish(list);
-        const double t2=tick_now();
         gpu.wait();
-        const double t3=tick_now();
-        profile[0]+=t1-t0; profile[1]+=t2-t1; profile[2]+=t3-t2;
         while(const auto stopped=halt.as<uint32_t>()[0]) {
             const size_t l=stopped-1;
             require(l>=from && l<to,"gpu: halted at a layer that was not asked for");
@@ -145,10 +137,8 @@ private:
             gpu.submit(next);
             gpu.wait();
         }
-        const double t4=tick_now();
         for(size_t l=from;l<to;l++) {arena.touch(l,chosen(l)); note(l,0);}
         wish();
-        profile[3]+=tick_now()-t4;
     }
     // The same for a few tokens. rest(l): everything from the experts of layer l on.
     template<class Rest> void run_few(VkCommandBuffer whole,std::span<const Counts> sizes,uint32_t tokens,Rest&& rest) {
@@ -266,7 +256,7 @@ public:
     uint64_t halts=0;
     // How far an expert may be behind a missing one and still be taken in its place, in tokens read one by one or a few
     // together: 0 to 1, 0: never, the model's own choice.
-    void favour(float f,float weighty=2) {halt.as<float>()[1]=f; halt.as<float>()[2]=weighty;}
+    void favour(float f) {halt.as<float>()[1]=f;}
     float favour() const {return halt.as<float>()[1];}
 
     Experts(Device& g,const Weights& w,Arena& a):gpu(g),size(w.sizes),first(size.first_expert_layer),
@@ -287,8 +277,8 @@ public:
 
         constexpr size_t T=together,R=T*used;
         counts_now=gpu.buffer(most_sizes*sizeof(Counts),true);
-        halt=gpu.buffer((3+size.layers*used)*4);
-        std::ranges::fill(halt.as<uint32_t>().subspan(3),UINT32_MAX);
+        halt=gpu.buffer((2+size.layers*used)*4);
+        std::ranges::fill(halt.as<uint32_t>().subspan(2),UINT32_MAX);
         favour(0);
         biases=gpu.buffer(size.layers*size.experts*4);
         given=gpu.buffer(T*width*4);

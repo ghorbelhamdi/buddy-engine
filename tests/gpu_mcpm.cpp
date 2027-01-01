@@ -569,9 +569,7 @@ static void favour(const Weights& w,char* budget,std::span<char*> values) {
     struct Top {std::array<uint32_t,kept> id; std::array<float,kept> p;};
     std::vector<Top> exact;
     for(auto value:values) {
-        // F, F:N (reads at most N ahead), wW: only experts of less weight than W are ever replaced
-        if(*value=='w') experts.favour(1,std::strtof(value+1,nullptr)); else experts.favour(std::strtof(value,nullptr));
-        const char* colon=std::strchr(value,':'); arena.most_later=colon?std::strtoul(colon+1,nullptr,10):Arena::later;
+        experts.favour(std::strtof(value,nullptr));
         size_t place=0;
         double sums[6]={};
         for(size_t i=0;i<=all.size();i++) {
@@ -586,14 +584,12 @@ static void favour(const Weights& w,char* budget,std::span<char*> values) {
             L.read(std::span(ids).first(half));
             const auto misses=arena.misses,halts=experts.halts,landed=arena.landed;
             const double read=arena.seconds,waited=arena.waited;
-            double working=0,loss=0,moved=0,low=1e9,balancing=0; size_t other=0; profile={};
+            double working=0,loss=0,moved=0,low=1e9; size_t other=0;
             for(size_t t=half;t<n;t++) {
                 const double t0=seconds();
                 L.read(std::span(ids).subspan(t,1));
                 working+=seconds()-t0;
-                const double t1=seconds();
-                if((t-half)%16==15 && !std::getenv("NOBAL")) arena.balance();
-                balancing+=seconds()-t1;
+                if((t-half)%16==15) arena.balance();
                 low=std::min(low,available());
                 const auto q=L.scores();
                 const double top=*std::ranges::max_element(q);
@@ -617,7 +613,6 @@ static void favour(const Weights& w,char* budget,std::span<char*> values) {
             printf("favour %s, text %zu, %zu places: %.0f tokens, loss %.4f, moved %.4f, other best token %.1f%%, %.1f tokens/s, %.1f halts, %.1f read %.1f landed a token, %.1f + %.1f ms, free %.0f MB\n",
                    value,i,arena.room(w.sizes.first_expert_layer),m,loss/m,moved/m,100*double(other)/m,m/working,double(experts.halts-halts)/m,double(arena.misses-misses)/m,
                    double(arena.landed-landed)/m,1000*(arena.seconds-read)/m,1000*(arena.waited-waited)/m,low);
-            printf("   balance %.2f, land %.2f, submit %.2f, wait %.2f, touch %.2f ms a token\n",1000*balancing/m,1000*profile[0]/m,1000*profile[1]/m,1000*profile[2]/m,1000*profile[3]/m);
             sums[0]+=loss; sums[1]+=moved; sums[2]+=double(other); sums[3]+=working; sums[4]+=m;
         }
     }
