@@ -17,7 +17,13 @@ layout(set=0,binding=4,std430) readonly buffer Mb { vec4 MEAN[]; };
 layout(set=0,binding=5,std430) readonly buffer Lb { uint LIST[]; };
 layout(set=0,binding=6,std430) readonly buffer Cb { uint COUNT[]; };
 layout(set=0,binding=7,std430) writeonly buffer Yb { float Y[]; };
-layout(push_constant) uniform P { uint words; uint token; } p;
+layout(set=0,binding=8,std430) readonly buffer W2b { uvec4 W2[]; };    // the words from `split` on
+layout(push_constant) uniform P { uint words; uint token; uint split; } p;
+bool second;
+uvec4 weights(uint at) {
+    if (second) return W2[at];
+    return W[at];
+}
 shared float part[128];
 int dots(ivec4 a, ivec4 b) {
     return dotPacked4x8AccSatEXT(a.x, b.x, dotPacked4x8AccSatEXT(a.y, b.y, dotPacked4x8AccSatEXT(a.z, b.z, dotPacked4x8EXT(a.w, b.w))));
@@ -31,14 +37,16 @@ void main() {
     shared_part = 0.0;
     for (uint k = 0u; k < 128u; k++) shared_part += part[k];
     if (i >= min(COUNT[p.token], MOST)) return;
-    uint word = LIST[p.token * MOST + i], base = (word / ROWS) * STRIDE * ROWS + word % ROWS;
+    uint word = LIST[p.token * MOST + i];
+    second = word >= p.split;
+    uint row = second ? word - p.split : word, base = (row / ROWS) * STRIDE * ROWS + row % ROWS;
     float sum = 0.0;
     for (uint b = 0u; b < BLOCKS; b++) {
-        float d = 0.25 * unpackHalf2x16(W[base + BLOCKS * 13u * ROWS][b / 2u])[b & 1u];
-        ivec4 scales = ivec4(W[base + (b * 13u + 12u) * ROWS]);
+        float d = 0.25 * unpackHalf2x16(weights(base + BLOCKS * 13u * ROWS)[b / 2u])[b & 1u];
+        ivec4 scales = ivec4(weights(base + (b * 13u + 12u) * ROWS));
         [[unroll]] for (uint n = 0u; n < 4u; n++) {
             uint at = base + (b * 13u + 3u * n) * ROWS, x = p.token * 128u + b * 16u + 4u * n;
-            uvec4 a = W[at], c = W[at + ROWS], e = W[at + 2u * ROWS];
+            uvec4 a = weights(at), c = weights(at + ROWS), e = weights(at + 2u * ROWS);
             vec2 by = n % 2u == 0u ? XS[x / 8u].xy : XS[x / 8u].zw;
             ivec4 rest = ivec4(((a << 6u) & 0xc0c0c0c0u) | ((c << 4u) & 0x30303030u) | ((e << 2u) & 0x0c0c0c0cu));
             int s = scales[n];

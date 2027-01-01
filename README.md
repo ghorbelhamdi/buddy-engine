@@ -90,7 +90,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer choose-
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-It answers one request at a time, text only, and always picks the likeliest token (temperature and the like are ignored).
+It answers one request at a time, text only. `temperature`, `top_k`, `top_p`, `seed` and the like work as usual.
 A streamed tool call comes whole, once it is complete. What the model writes of it comes before that in comment lines, which
 clients skip: `: call ID "text"`, for a call that will be `call_ID_0`.
 The window is 32,768 tokens.
@@ -165,7 +165,7 @@ only, needs the module from `dsp/build.sh`).
 | `BUDDY_CACHE_SPLIT=N` | With an overlay whose experts have two sizes, give the larger ones N percent of the cache (0: one slot size for all). By default both are cached in the same proportion. |
 | `BUDDY_SKIN_LIMIT` | The temperature to pause at, 45 to 55 °C (53 by default) |
 | `BUDDY_THINK=1` | Let the model think before it answers, when a request doesn't say |
-| `BUDDY_SYSTEM_CACHE_DIR` | Keep what was read of system prompts in this folder, so the next start doesn't read them again. The files hold those prompts unencrypted |
+| `BUDDY_SYSTEM_CACHE_DIR` | Keep what was read of system prompts in this folder, so the next start doesn't read them again. A folder for each model. The files hold those prompts unencrypted |
 | `BUDDY_STATUS_FILE` | A file with the live progress, speed and temperature |
 | `BUDDY_ERROR_LOG` | A file for what went wrong |
 

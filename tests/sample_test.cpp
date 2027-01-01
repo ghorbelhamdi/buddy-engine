@@ -13,6 +13,12 @@ int main() {
     Sampler pen({0,1,1.5f,0,1});
     check(pen.pick(s)==1,"first pick");
     check(pen.pick(s)==2,"presence moves the next pick off a token already written");
+    // a temperature next to zero, without a top_k: the best one
+    for(float temperature:{1e-40f,1e-20f,1e-5f}) {
+        Sampler cold({temperature,0.95f,0,0,3});
+        const std::vector<float> few{0.5f,2.0f,1.9f,-3.0f};
+        if(cold.pick(few)!=1) {std::puts("sample: a temperature next to zero"); return 1;}
+    }
     // top_k 1 at any temperature: the best only
     Sampler k1({1.0f,1,0,1,7});
     for(int i=0;i<200;i++) check(k1.pick(s)==1,"top_k 1");

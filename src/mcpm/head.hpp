@@ -25,11 +25,13 @@ class Head {
         1342,1401,1442,1462,1533,1559,1605,1635,1841,1915,1959,1994,2009,2025};
     Device& gpu;
     const size_t words;
+    size_t split=0;                          // the words before it are in the first half of `whole`
     Matrix whole;
     Device::Buffer rough,where,mean,top,list,count,sizes,levels;
     Device::Kernel one,four,level,pick,exact;
     VkDescriptorSet to{},to_level{},to_pick{},to_exact{};
     struct Push {uint32_t words,tokens;};
+    struct ExactPush {uint32_t words,token,split;};
     struct PickPush {uint32_t words,tokens; float behind;};
 
 public:
@@ -55,11 +57,14 @@ public:
         one=gpu.kernel(spv::spv_m_head1,8,sizeof(Push));
         four=gpu.kernel(spv::spv_m_head4,8,sizeof(Push));
         pick=gpu.kernel(spv::spv_m_head_pick,6,sizeof(PickPush));
-        exact=gpu.kernel(spv::spv_m_head_exact,8,sizeof(Push));
+        exact=gpu.kernel(spv::spv_m_head_exact,9,sizeof(ExactPush));
         to=gpu.set(one,{&rough,&x,&xs,&xl,&h,&where,&scores,&top});
         to_pick=gpu.set(pick,{&scores,&top,&list,&count,&sizes,&levels});
         to_level=gpu.set(level,{&scores,&top,&levels});
-        to_exact=gpu.set(exact,{&whole.data,&x,&xs,&h,&mean,&list,&count,&scores});
+        // (in two halves: with this many words it is more than a GPU must be able to see at once)
+        split=(words/side+1)/2*side;
+        const size_t first=whole.data.size/words*split;
+        to_exact=gpu.set(exact,{{&whole.data,0,first},&x,&xs,&h,&mean,&list,&count,&scores,{&whole.data,first,whole.data.size-first}});
         reset();
         const auto* rows=t.data.data();
         const auto common=mean.as<float>();
@@ -122,7 +127,7 @@ public:
         gpu.barrier_sizes(c);
         gpu.use(c,exact,to_exact);
         for(uint32_t t=0;t<tokens;t++) {
-            gpu.push(c,exact,Push{uint32_t(words),t});
+            gpu.push(c,exact,ExactPush{uint32_t(words),t,uint32_t(split)});
             gpu.dispatch(c,sizes,t);
         }
     }

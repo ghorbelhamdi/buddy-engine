@@ -28,7 +28,7 @@ public:
         const size_t n=scores.size();
         if(!n) throw std::runtime_error("empty scores");
         auto score=[&](size_t i) {return scores[i]-(s.presence!=0 && seen.count(uint32_t(i))?s.presence:0.0f);};
-        if(s.temperature<=0) {
+        if(s.temperature<1e-4f) {            // (so near to zero the best one is certain, and 1/temperature may be infinite)
             size_t best=0;
             float top=score(0);
             for(size_t i=1;i<n;i++) if(float v=score(i);v>top) {top=v;best=i;}

@@ -21,6 +21,13 @@ public:
         size_t size=0;
         template<class T> std::span<T> as() const {return {reinterpret_cast<T*>(data),size/sizeof(T)};}
     };
+    // What a kernel sees of a buffer: all of it, or so many bytes from there on.
+    struct Range {
+        const Buffer* buffer;
+        size_t at=0,bytes=0;
+        Range(const Buffer* b):buffer(b),bytes(b->size) {}
+        Range(const Buffer* b,size_t at,size_t bytes):buffer(b),at(at),bytes(bytes) {}
+    };
     struct Kernel {
         VkDescriptorSetLayout set{};
         VkPipelineLayout layout{};
@@ -330,7 +337,7 @@ public:
         kernels.push_back(k);
         return k;
     }
-    VkDescriptorSet set(const Kernel& k,std::initializer_list<const Buffer*> of) {
+    VkDescriptorSet set(const Kernel& k,std::initializer_list<Range> of) {
         require(of.size()==k.bindings,"gpu: wrong number of buffers");
         VkDescriptorSet s{};
         VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -349,7 +356,10 @@ public:
         }
         std::vector<VkDescriptorBufferInfo> b;
         std::vector<VkWriteDescriptorSet> w;
-        for(auto x:of) b.push_back({x->handle,0,VK_WHOLE_SIZE});
+        for(auto& x:of) {
+            require(x.bytes<=largest_binding,"this GPU cannot see a buffer of this size at once");
+            b.push_back({x.buffer->handle,x.at,x.bytes});
+        }
         for(uint32_t i=0;i<b.size();i++) {
             VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             x.dstSet=s;

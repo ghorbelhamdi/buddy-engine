@@ -103,6 +103,7 @@ public:
         std::vector<uint32_t> step{last},out;
         if(looking && !missed && most>1) {
             lookup.follow(text,last);
+            make_room(text.size()+1+std::min(drafts,context-text.size()-1));   // (it may take experts' places)
             // (each token may need 16 experts of its own at once)
             const size_t room=std::min({drafts,most-1,arena->room()/Arena::most_a_token-1,context-text.size()-1});
             for(auto id:lookup.propose(room,stop)) step.push_back(id);

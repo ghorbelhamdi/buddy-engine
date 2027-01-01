@@ -115,6 +115,9 @@ struct LayersProbe {
         printf(" layer 0 %.2f; output %.2f; all %.2f\n",part[n]/runs,part[n+1]/runs,part[n+2]/runs);
     }
     // The scores of every word from the matrix as it is in the file, with the inputs of the last output, less their mean.
+    static std::span<const uint32_t> listed(Layers& L) {   // (for the first state)
+        return L.head->list.as<uint32_t>().first(std::min<size_t>(L.head->count.as<uint32_t>()[0],Head::longest));
+    }
     static Vec all_scores(Layers& L,const Tensor& t) {
         const auto x=L.experts.x.as<int8_t>();
         const auto xs=L.experts.xs.as<float>(),h=L.experts.h.as<float>(),mean=L.head->mean.as<float>();
@@ -819,6 +822,8 @@ static void head(const Weights& w,char* budget,size_t every) {
         L.cut(0);
         size_t n=0,same=0;
         double moved=0,worst=0,fine=0,rough=0,twenty=0;
+        std::array<double,2> apart{};
+        std::array<size_t,2> near{};
         for(size_t at=0;at<ids.size();) {
             const auto part=std::span(ids).subspan(at,std::min<size_t>(512,ids.size()-at));
             L.read(part,false);
@@ -842,12 +847,20 @@ static void head(const Weights& w,char* budget,size_t every) {
                 std::nth_element(order.begin(),order.begin()+19,order.end(),std::greater{});
                 std::nth_element(other.begin(),other.begin()+19,other.end(),std::greater{});
                 for(size_t i=0;i<p.size();i++) {kl+=std::exp(p[i]-a)*((p[i]-a)-(got[i]-b)); in+=p[i]>=order[19] && got[i]>=other[19];}
+                // (the words with an exact score, whichever half of the matrix they are in)
+                for(auto i:LayersProbe::listed(L)) {
+                    const size_t half=i>=p.size()/2;
+                    apart[half]=std::max(apart[half],std::abs(double(got[i])-double(p[i])));
+                    ++near[half];
+                }
                 moved+=kl; worst=std::max(worst,kl); same+=top(p)==top(std::span(got)); twenty+=double(in)/20;
                 rough+=t1-t0; fine+=t2-t1;
             }
             at+=part.size();
         }
         printf("%zu states: best word the same %.2f%%, best 20 %.2f%%, moved %.5f, at most %.4f; %.2f ms GPU, %.2f ms CPU\n",n,100*double(same)/double(n),100*twenty/double(n),moved/double(n),worst,1000*rough/double(n),1000*fine/double(n));
+        printf("  words with exact scores, first and second half: %zu and %zu, at most %.5f and %.5f off\n",near[0],near[1],apart[0],apart[1]);
+        require(apart[0]<0.02 && apart[1]<0.02,"exact scores are off");
     }
 }
 // The states behind the last layer, for all texts read together.

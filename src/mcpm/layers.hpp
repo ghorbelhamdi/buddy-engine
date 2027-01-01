@@ -439,7 +439,10 @@ public:
             std::vector<Device::Bind> binds;
             for(size_t l=0;l<layers.size();l++) for(size_t i=0;i<2;i++)
                 binds.push_back({i?&layers[l].v:&layers[l].k,n*part,part,more?pieces[n].memory:VK_NULL_HANDLE,more?(2*l+i)*part:0});
-            gpu.bind(binds);
+            try {gpu.bind(binds);} catch(...) {
+                if(more) {gpu.free(pieces.back()); pieces.pop_back();}
+                throw;
+            }
             if(!more) {gpu.free(pieces.back()); pieces.pop_back();}
         }
     }

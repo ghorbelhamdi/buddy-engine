@@ -130,7 +130,7 @@ private:
         auto& piece=l.groups.at(g)=memory.data?memory:gpu.piece(l.stacks[0],group_bytes);
         std::array<Device::Bind,3> b;
         for(size_t p=0;p<3;p++) b[p]={&l.stacks[p],g*group*Slot::bytes,group*Slot::bytes,piece.memory,p*group*Slot::bytes};
-        gpu.bind(b);
+        try {gpu.bind(b);} catch(...) {gpu.free(piece); throw;}   // (addresses without memory don't count)
         l.room+=group;
     }
     // Takes away the memory of the group whose experts are used least.
@@ -420,7 +420,7 @@ public:
                 const auto t=weights.expert(layer,e,p);
                 three[size_t(p)]={t.file,size_t(t.data.data()-t.file->bytes.data()),raw.data+((landing+start+wishes.size())*3+size_t(p))*Slot::bytes};
             }
-            if(!std::ranges::all_of(three,[&](auto& j) {return direct(j);})) return;
+            if(!std::ranges::all_of(three,[&](auto& j) {return direct(j);})) continue;   // (one that lies across pages in the file)
             ++of[layer-first];
             wishes.push_back({layer,e});
             pending_later.insert(pending_later.end(),three.begin(),three.end());
@@ -549,6 +549,7 @@ public:
     }
     // A failed read leaves places with wrong bytes: nothing of the layer counts any more.
     void forget(size_t layer) {
+        gpu.wait();                          // (it may still work on the experts that were there)
         std::unique_lock guard(lock);
         done.wait(guard,[&] {return !open;});
         failure=nullptr;
