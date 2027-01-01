@@ -31,13 +31,19 @@ private:
         std::vector<Device::Piece> groups;   // by number; no data: no memory there now
         std::vector<uint32_t> holds;         // by place
         std::vector<uint64_t> used;          // by expert: when it was last needed
+        std::vector<float> recent,steady;    // by expert: the share of tokens that used it, of the last few and of the last hundred or so
         size_t room=0;                       // places with memory
+        float keen(uint32_t e) const {return recent[e]+steady[e];}
         // How often an expert was needed that had n others needed more lately, for n in eights; it fades.
         std::vector<float> depths;
         std::array<VkCommandBuffer,2> unpack{};
+        VkCommandBuffer unpack_later{};
     };
     struct Job {const Mapping* file; size_t offset; uint8_t* to;};   // a matrix
     static constexpr size_t landing=32;           // experts between the file and their places, at most
+public:
+    static constexpr size_t later=24,later_a_layer=8;   // and those that are read while the GPU computes, behind them
+private:
     Device& gpu;
     const Weights& weights;
     const size_t first,experts;
@@ -58,6 +64,14 @@ private:
     std::vector<iocb> asked;
     std::vector<Job> pending;
     size_t in_queue=0;
+    // Read ahead of being needed, in a queue of their own.
+    struct Wish {size_t layer; uint32_t expert;};
+    aio_context_t queue_later=0;
+    std::vector<iocb> asked_later;
+    std::vector<Job> pending_later;
+    std::vector<Wish> wishes;
+    size_t in_queue_later=0;
+    size_t side_later=0;                     // the GPU may still empty one half while the other one fills
 
     bool direct(const Job& j) const {return files.at(j.file).fd>=0 && j.offset%4096==0;}
     // got: bytes that are there already; negative: none, and not that way
@@ -118,14 +132,14 @@ private:
         gpu.bind(b);
         l.room+=group;
     }
-    // Takes away the memory of the group whose experts were needed least lately.
+    // Takes away the memory of the group whose experts are used least.
     Device::Piece drop_group(size_t layer) {
         auto& l=at(layer);
         size_t worst=0;
-        uint64_t least=UINT64_MAX;
+        float least=INFINITY;
         for(size_t g=0;g<l.groups.size();g++) if(l.groups[g].data) {
-            uint64_t sum=0;
-            for(size_t i=0;i<group;i++) if(auto e=l.holds[g*group+i];e!=absent) sum+=l.used[e];
+            float sum=0;
+            for(size_t i=0;i<group;i++) if(auto e=l.holds[g*group+i];e!=absent) sum+=l.keen(e);
             if(sum<least) {least=sum;worst=g;}
         }
         for(size_t i=0;i<group;i++) leave(layer,uint32_t(worst*group+i));
@@ -191,6 +205,17 @@ private:
         if(failure) bad=std::exchange(failure,nullptr);
         if(bad) std::rethrow_exception(bad);
     }
+    void finish_later() {
+        while(in_queue_later) {
+            std::array<io_event,16> events;
+            const auto n=syscall(__NR_io_getevents,queue_later,1L,long(std::min(in_queue_later,events.size())),events.data(),nullptr);
+            if(n<0 && errno==EINTR) continue;
+            if(n<=0) std::terminate();
+            in_queue_later-=size_t(n);
+            for(long i=0;i<n;i++) try {read(pending_later[events[size_t(i)].data],ssize_t(events[size_t(i)].res));}
+                                  catch(...) {wishes[events[size_t(i)].data/3].expert=absent;}   // (then it is not there)
+        }
+    }
     VkCommandBuffer place_all(size_t layer,std::span<const Load> loads,bool busy=false) {
         auto& l=at(layer);
         for(auto& x:loads) {
@@ -228,6 +253,9 @@ public:
     Device::Buffer places;                   // [layer * experts + expert]: where the expert is
     uint64_t misses=0;                       // experts read because a token needed them
     double seconds=0;                        // and the time that took
+    size_t most_later=later;
+    uint64_t landed=0;                       // experts read while the GPU computed
+    double waited=0;                         // and the time it had to wait for them
     const size_t least,all;                  // room in bytes: for the smallest arena that works, for every expert
 
     // The least memory that writing works with: 48 places a layer.
@@ -254,23 +282,26 @@ public:
             l.groups.resize(groups);
             l.holds.assign(groups*group,absent);
             l.used.assign(experts,0);
+            l.recent.assign(experts,0);
+            l.steady.assign(experts,0);
             l.depths.assign(groups+1,0);
         }
-        raw=gpu.buffer(landing*3*Slot::bytes);
-        moves=gpu.buffer(landing*8);
-        move_counts=gpu.buffer(2*6*4,true);
-        std::ranges::copy(std::array<uint32_t,12>{4,0,1,16,0,1,4,0,1,16,0,1},move_counts.as<uint32_t>().begin());
+        raw=gpu.buffer((landing+2*later)*3*Slot::bytes);
+        moves=gpu.buffer((landing+layers.size()*later_a_layer)*8);
+        move_counts=gpu.buffer((2+layers.size())*6*4,true);
+        for(size_t i=0;i<2+layers.size();i++) std::ranges::copy(std::array<uint32_t,6>{4,0,1,16,0,1},move_counts.as<uint32_t>().begin()+long(6*i));
         unpack=gpu.kernel(spv::spv_m_unpack,3,8);
         unpack_down=gpu.kernel(spv::spv_m_unpack_down,3,8);
         for(auto& l:layers) {
             std::array<VkDescriptorSet,3> sets;
             for(size_t p=0;p<3;p++) sets[p]=gpu.set(p==2?unpack_down:unpack,{&raw,&moves,&l.stacks[p]});
-            for(uint32_t side=0;side<2;side++) {
-                const auto c=l.unpack[side]=gpu.record();
+            for(uint32_t side=0;side<3;side++) {
+                const auto c=(side<2?l.unpack[side]:l.unpack_later)=gpu.record();
+                const auto i=uint32_t(&l-layers.data()),entry=side<2?side:2+i,from=side<2?side*uint32_t(landing/2):uint32_t(landing+i*later_a_layer);
                 for(uint32_t p=0;p<3;p++) {
                     gpu.use(c,p==2?unpack_down:unpack,sets[p]);
-                    gpu.push(c,unpack,std::array<uint32_t,2>{p,side*uint32_t(landing/2)});
-                    gpu.dispatch(c,move_counts,2*side+(p==2));
+                    gpu.push(c,unpack,std::array<uint32_t,2>{p,from});
+                    gpu.dispatch(c,move_counts,2*entry+(p==2));
                 }
                 gpu.finish(c);
             }
@@ -279,11 +310,14 @@ public:
         std::ranges::fill(places.as<uint32_t>(),absent);
         resize(bytes);
         if(syscall(__NR_io_setup,unsigned(landing*3),&queue)<0) queue=0;
+        if(syscall(__NR_io_setup,unsigned(later*3),&queue_later)<0) queue_later=0;
         try {for(size_t i=0;i<threads;i++) readers.emplace_back(&Arena::reader,this);} catch(...) {stop();throw;}
     }
     Arena(const Arena&)=delete;
     ~Arena() {
         stop();
+        finish_later();
+        if(queue_later) syscall(__NR_io_destroy,queue_later);
         if(queue) syscall(__NR_io_destroy,queue);
     }
 
@@ -325,21 +359,97 @@ public:
         }
         if(loads.empty()) return {};
         const auto begin=std::chrono::steady_clock::now();
-        // empty places first, then the experts that were not needed for the longest time
-        std::vector<std::pair<uint64_t,uint32_t>> free;
+        // empty places first, then the experts that are used least
+        std::vector<std::tuple<float,uint64_t,uint32_t>> free;
         for(uint32_t p=0;p<l.holds.size();p++) if(l.groups[p/group].data) {
             const auto e=l.holds[p];
-            if(e==absent) free.emplace_back(0,p);
-            else if(l.used[e]<=before) free.emplace_back(l.used[e]+1,p);
+            if(e==absent) free.emplace_back(-1.f,0,p);
+            else if(l.used[e]<=before) free.emplace_back(l.keen(e),l.used[e],p);
         }
         require(loads.size()<=free.size(),"more experts needed at once than the layer has room for");
         std::ranges::partial_sort(free,free.begin()+long(loads.size()));
-        for(size_t i=0;i<loads.size();i++) loads[i].place=free[i].second;
+        for(size_t i=0;i<loads.size();i++) loads[i].place=std::get<2>(free[i]);
         require(!busy || loads.size()<=landing/2,"too many experts at once");
         const auto last=place_all(layer,loads,busy);
         misses+=loads.size();
         seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
         return last;
+    }
+    // Starts reading these, the first ones if they are too many, without waiting. Nothing if the last ones have not been
+    // taken by land() yet.
+    template<class List> void wish(const List& list) {
+        if(!wishes.empty() || !queue_later) return;
+        asked_later.clear();
+        pending_later.clear();
+        std::vector<size_t> of(layers.size(),0);
+        for(const auto& [layer,e]:list) {
+            if(wishes.size()==most_later) break;
+            if(holds(layer,e) || of[layer-first]==later_a_layer) continue;
+            std::array<Job,3> three;
+            for(auto p:{Part::gate,Part::up,Part::down}) {
+                const auto t=weights.expert(layer,e,p);
+                three[size_t(p)]={t.file,size_t(t.data.data()-t.file->bytes.data()),raw.data+((landing+side_later*later+wishes.size())*3+size_t(p))*Slot::bytes};
+            }
+            if(!std::ranges::all_of(three,[&](auto& j) {return direct(j);})) return;
+            ++of[layer-first];
+            wishes.push_back({layer,e});
+            pending_later.insert(pending_later.end(),three.begin(),three.end());
+        }
+        if(wishes.empty()) return;
+        asked_later.assign(pending_later.size(),{});
+        std::vector<iocb*> refs;
+        for(size_t i=0;i<pending_later.size();i++) {
+            auto& a=asked_later[i];
+            a.aio_data=i;
+            a.aio_lio_opcode=IOCB_CMD_PREAD;
+            a.aio_fildes=uint32_t(files.at(pending_later[i].file).fd);
+            a.aio_buf=uint64_t(pending_later[i].to);
+            a.aio_nbytes=Slot::bytes;
+            a.aio_offset=int64_t(pending_later[i].offset);
+            refs.push_back(&a);
+        }
+        size_t given=0;
+        while(given<refs.size()) {
+            const auto n=syscall(__NR_io_submit,queue_later,long(refs.size()-given),refs.data()+given);
+            if(n<=0) break;
+            given+=size_t(n);
+        }
+        in_queue_later=given;
+        while(wishes.size()*3>given) wishes.pop_back();     // (whole experts only)
+    }
+    // What was wished for gets places, those whose experts are used least. The GPU must be idle; the command
+    // buffers have to run before anything that uses the experts.
+    void land(std::vector<VkCommandBuffer>& out) {
+        if(wishes.empty() && !in_queue_later) return;
+        const auto begin=std::chrono::steady_clock::now();
+        finish_later();
+        waited+=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+        std::vector<uint32_t> n(layers.size(),0);
+        for(size_t w=0;w<wishes.size();w++) {
+            const auto [layer,e]=wishes[w];
+            if(e==absent || holds(layer,e)) continue;
+            auto& l=at(layer);
+            uint32_t to=absent;
+            std::pair<float,uint64_t> least{INFINITY,0};
+            for(uint32_t p=0;p<l.holds.size();p++) if(l.groups[p/group].data) {
+                const auto held=l.holds[p];
+                const auto now=held==absent?std::pair(-1.f,uint64_t(0)):std::pair(l.keen(held),l.used[held]);
+                if(now<least) {least=now; to=p;}
+            }
+            leave(layer,to);
+            l.holds[to]=e;
+            where(layer,e)=to;
+            l.used[e]=++now;
+            moves.as<std::array<uint32_t,2>>()[landing+(layer-first)*later_a_layer+n[layer-first]++]={uint32_t(landing+side_later*later+w),to};
+            ++landed;
+        }
+        for(size_t i=0;i<layers.size();i++) if(n[i]) {
+            auto counts=move_counts.as<uint32_t>().subspan(6*(2+i));
+            counts[1]=counts[4]=n[i];
+            out.push_back(layers[i].unpack_later);
+        }
+        wishes.clear();
+        side_later^=1;
     }
     // Experts for the places that are still empty, before anything asks for them.
     void fill() {
@@ -364,6 +474,16 @@ public:
         if(ids.size()<=most_a_token && l.room<experts) for(auto e:ids)
             if(const auto when=l.used.at(e);when) ++l.depths[size_t(std::ranges::count_if(l.used,[&](auto u) {return u>when;}))/group];
         for(auto e:ids) l.used.at(e)=++now;
+    }
+    // Of so many tokens, how many used each expert or wanted it.
+    void note(size_t layer,std::span<const uint32_t> counts,size_t tokens) {
+        auto& l=at(layer);
+        const float fast=std::pow(0.5f,float(tokens)),slow=std::pow(0.98f,float(tokens));
+        for(size_t e=0;e<experts;e++) {
+            const float share=float(counts[e])/float(tokens);
+            l.recent[e]=fast*l.recent[e]+(1-fast)*share;
+            l.steady[e]=slow*l.steady[e]+(1-slow)*share;
+        }
     }
     // Moves a group's memory from the layer that would miss it least to the one that would use it most, if that clearly
     // pays: some layers of this model come back to the same experts far more than others. The GPU must be idle.

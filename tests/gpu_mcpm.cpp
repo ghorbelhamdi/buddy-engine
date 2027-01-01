@@ -3,6 +3,7 @@
 //   gpu_mcpm FILE check          a made-up file (tests/mcpm.py) or a real one; needs memory for every expert
 //   gpu_mcpm FILE time           GPU times of a token's experts
 //   gpu_mcpm FILE loss MIB...    < token ids, a text a line: mean loss, in so much memory for experts
+//   gpu_mcpm FILE favour MIB F...  < token ids: loss and speed when experts in memory come first (Experts::favour)
 //   gpu_mcpm FILE steps          GPU time of the parts of a token's step
 //   gpu_mcpm FILE layers         < token ids: every half layer against the CPU, from the same states
 //   gpu_mcpm FILE whole          the model against itself: tokens one by one, a few and many together, with experts to
@@ -46,6 +47,8 @@ struct ExpertsProbe {
     static void group(Experts& e,size_t l,size_t n) {e.group(l,n);}
 };
 struct LayersProbe {
+    static std::span<float> scores(Layers& L) {return L.experts.scores.as<float>();}
+    static std::span<float> biases(Layers& L) {return L.experts.biases.as<float>();}
     static std::span<float> states(Layers& L) {return L.experts.state.as<float>();}
     // attention, or the rest of the layer, for the tokens in `states` behind L.length
     static void half(Layers& L,size_t l,bool rest,uint32_t tokens) {
@@ -554,6 +557,97 @@ static void loss(const Weights& w,std::span<char*> budgets) {
         }
     }
 }
+// The first half of every text as a prompt, up to 300 tokens after it one by one, with several values of favour() (the
+// first one should be 0: the others are compared with it).
+static void favour(const Weights& w,char* budget,std::span<char*> values) {
+    const auto all=texts();
+    Device gpu;
+    Arena arena(gpu,w,memory(budget),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    prefer_fast_cores();
+    constexpr size_t kept=128;
+    struct Top {std::array<uint32_t,kept> id; std::array<float,kept> p;};
+    std::vector<Top> exact;
+    for(auto value:values) {
+        // F, F:N (reads at most N ahead), wW: only experts of less weight than W are ever replaced
+        if(*value=='w') experts.favour(1,std::strtof(value+1,nullptr)); else experts.favour(std::strtof(value,nullptr));
+        const char* colon=std::strchr(value,':'); arena.most_later=colon?std::strtoul(colon+1,nullptr,10):Arena::later;
+        size_t place=0;
+        double sums[6]={};
+        for(size_t i=0;i<=all.size();i++) {
+            if(i==all.size()) {
+                printf("favour %s, all: loss %.4f, moved %.4f, other best token %.1f%%, %.1f tokens/s\n",value,sums[0]/sums[4],sums[1]/sums[4],100*sums[2]/sums[4],sums[4]/sums[3]);
+                break;
+            }
+            const auto& ids=all[i];
+            const size_t half=ids.size()/2,n=std::min(ids.size()-1,half+300);
+            arena.resize(0); arena.resize(memory(budget)); arena.fill();
+            L.cut(0);
+            L.read(std::span(ids).first(half));
+            const auto misses=arena.misses,halts=experts.halts,landed=arena.landed;
+            const double read=arena.seconds,waited=arena.waited;
+            double working=0,loss=0,moved=0,low=1e9,balancing=0; size_t other=0; profile={};
+            for(size_t t=half;t<n;t++) {
+                const double t0=seconds();
+                L.read(std::span(ids).subspan(t,1));
+                working+=seconds()-t0;
+                const double t1=seconds();
+                if((t-half)%16==15 && !std::getenv("NOBAL")) arena.balance();
+                balancing+=seconds()-t1;
+                low=std::min(low,available());
+                const auto q=L.scores.as<float>().first(w.sizes.vocabulary);
+                const double top=*std::ranges::max_element(q);
+                double total=0;
+                for(auto a:q) total+=std::exp(a-top);
+                const double base=std::log(total)+top;
+                loss+=base-q[ids[t+1]];
+                if(value==values[0]) {
+                    std::vector<uint32_t> order(q.size());
+                    std::iota(order.begin(),order.end(),0u);
+                    std::ranges::partial_sort(order,order.begin()+kept,std::greater{},[&](uint32_t k) {return q[k];});
+                    auto& e=exact.emplace_back();
+                    for(size_t k=0;k<kept;k++) {e.id[k]=order[k]; e.p[k]=float(q[order[k]]-base);}
+                } else {
+                    const auto& e=exact.at(place++);
+                    for(size_t k=0;k<kept;k++) moved+=std::exp(double(e.p[k]))*(double(e.p[k])-(q[e.id[k]]-base));
+                    other+=double(q[e.id[0]])<top;
+                }
+            }
+            const double m=double(n-half);
+            printf("favour %s, text %zu, %zu places: %.0f tokens, loss %.4f, moved %.4f, other best token %.1f%%, %.1f tokens/s, %.1f halts, %.1f read %.1f landed a token, %.1f + %.1f ms, free %.0f MB\n",
+                   value,i,arena.room(w.sizes.first_expert_layer),m,loss/m,moved/m,100*double(other)/m,m/working,double(experts.halts-halts)/m,double(arena.misses-misses)/m,
+                   double(arena.landed-landed)/m,1000*(arena.seconds-read)/m,1000*(arena.waited-waited)/m,low);
+            printf("   balance %.2f, land %.2f, submit %.2f, wait %.2f, touch %.2f ms a token\n",1000*balancing/m,1000*profile[0]/m,1000*profile[1]/m,1000*profile[2]/m,1000*profile[3]/m);
+            sums[0]+=loss; sums[1]+=moved; sums[2]+=double(other); sums[3]+=working; sums[4]+=m;
+        }
+    }
+}
+// Every router's scores (after the sigmoid) and keys, a layer after the other, for all texts read together.
+static void routers(const Weights& w,char* budget,const char* out) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budget),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    FILE* f=fopen(out,"wb");
+    for(auto& ids:texts()) {
+        const uint32_t n=uint32_t(ids.size());
+        fwrite(&n,4,1,f);
+        L.cut(0);
+        size_t part=0;
+        L.poll=[&](size_t l) {
+            const auto s=LayersProbe::scores(L).first(part*160),b=LayersProbe::biases(L).subspan(l*160,160);
+            std::vector<float> v;
+            for(size_t i=0;i<s.size();i++) {const float x=1/(1+std::exp(-s[i])); v.push_back(x); v.push_back(x+b[i%160]);}
+            fwrite(v.data(),4,v.size(),f);
+        };
+        for(size_t at=0;at<n;at+=part) {
+            part=std::min<size_t>(512,n-at);
+            L.read(std::span(ids).subspan(at,part),false);
+        }
+    }
+    fclose(f);
+}
 int main(int argc,char** argv) try {
     setvbuf(stdout,nullptr,_IOLBF,0);
     require(argc>=3,"usage: gpu_mcpm FILE check|time|steps|layers|whole|loss MIB...");
@@ -566,6 +660,8 @@ int main(int argc,char** argv) try {
     else if(what=="steps") steps(w);
     else if(what=="whole") whole(w);
     else if(what=="loss" && argc>3) loss(w,{argv+3,size_t(argc-3)});
+    else if(what=="routers" && argc==5) routers(w,argv[3],argv[4]);
+    else if(what=="favour" && argc>4) favour(w,argv[3],{argv+4,size_t(argc-4)});
     else throw std::runtime_error("unknown test");
 } catch(const std::exception& e) {
     fprintf(stderr,"gpu_mcpm: %s\n",e.what());

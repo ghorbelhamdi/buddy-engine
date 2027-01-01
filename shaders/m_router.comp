@@ -4,25 +4,34 @@
 // Their weights are the sigmoids alone over their sum, times a factor. Then their places in memory. If one is not there,
 // this layer writes its number to HALT and sets the sizes of all dispatches that follow it to zero: the rest of the
 // submission does nothing, and the CPU goes on from here when it has read the expert.
+// An expert that is in memory comes ahead of one that is not if it is less than FAVOUR behind it. The missing ones that
+// would have been chosen without that are in WANTED, for the CPU to read while other tokens are computed.
 layout(local_size_x=256) in;
 layout(set=0,binding=0,std430) readonly buffer Sb { float S[]; };        // [token][expert]
 layout(set=0,binding=1,std430) readonly buffer Bb { float BIAS[]; };     // [layer][expert], without the layer's mean
 layout(set=0,binding=2,std430) readonly buffer Lb { uint PLACE[]; };     // [layer][expert]
 layout(set=0,binding=3,std430) writeonly buffer Rb { uint R[]; };        // [token] places 0..15, weights 16..31, experts 32..47
-layout(set=0,binding=4,std430) buffer Hb { uint HALT; };                 // layer + 1, 0: none
+layout(set=0,binding=4,std430) buffer Hb { uint HALT; float FAVOUR; float WEIGHTY; uint WANTED[]; };   // layer + 1, 0: none; [layer][rank], the first token's
 layout(set=0,binding=5,std430) writeonly buffer Cb { uint SIZE[]; };     // three a dispatch
 layout(push_constant) uniform P { uint layer; uint experts; float scale; uint sizes; } p;   // sizes: how many to clear, 0: never halt
 shared float share[256];
 shared vec4 keys[64];
 shared uint chosen[16];
+shared vec4 fair[64];    // the keys without the favour
+shared uint wanted[16];
 void main() {
     uint e = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, base = p.layer * p.experts;
-    float mine = -1.0e9;
+    float mine = -1.0e9, own = -1.0e9, favour = p.sizes > 0u ? FAVOUR : 0.0;
+    bool here = true;
+    if (e < 16u) wanted[e] = 0xffffffffu;
     if (e < p.experts) {
         share[e] = 1.0 / (1.0 + exp(-S[t * p.experts + e]));
-        mine = share[e] + BIAS[base + e];
+        own = share[e] + BIAS[base + e];
+        here = PLACE[base + e] != 0xffffffffu;
+        mine = here || share[e] > WEIGHTY ? own + favour : own;
     }
     keys[e / 4u][e % 4u] = mine;
+    fair[e / 4u][e % 4u] = own;
     barrier();
     if (e < p.experts) {
         // how many come before this one: higher, or equal with a lower number
@@ -30,8 +39,15 @@ void main() {
         for (uint j = 0u; j < (p.experts + 3u) / 4u; j++) ahead += mix(uvec4(greaterThan(keys[j], vec4(mine))), uvec4(greaterThanEqual(keys[j], vec4(mine))), lessThan(4u * j + uvec4(0u, 1u, 2u, 3u), uvec4(e)));
         uint rank = ahead.x + ahead.y + ahead.z + ahead.w;
         if (rank < 16u) chosen[rank] = e;
+        if (!here && favour > 0.0 && t == 0u) {
+            ahead = uvec4(0u);
+            for (uint j = 0u; j < (p.experts + 3u) / 4u; j++) ahead += mix(uvec4(greaterThan(fair[j], vec4(own))), uvec4(greaterThanEqual(fair[j], vec4(own))), lessThan(4u * j + uvec4(0u, 1u, 2u, 3u), uvec4(e)));
+            rank = ahead.x + ahead.y + ahead.z + ahead.w;
+            if (rank < 16u) wanted[rank] = e;
+        }
     }
     barrier();
+    if (e < 16u && t == 0u && favour > 0.0) WANTED[p.layer * 16u + e] = wanted[e];
     if (e == 0u) {
         float total = 1e-20;
         bool there = true;
