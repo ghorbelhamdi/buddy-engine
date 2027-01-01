@@ -243,11 +243,13 @@ private:
         apply_many(l,uint32_t(tokens),false);
         finish();
     }
-    void finish() {
+    // ahead: the layer whose router runs in it, if most of its experts will be needed.
+    void finish(size_t ahead=SIZE_MAX) {
         gpu.finish(scratch);
         before.push_back(scratch);
         gpu.submit(before);
         before.clear();
+        if(ahead!=SIZE_MAX) arena.ahead(ahead);
         gpu.wait();
     }
 public:

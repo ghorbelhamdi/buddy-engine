@@ -268,6 +268,7 @@ private:
             if(score) next.push_back(finish);
         });
     }
+    static constexpr uint32_t reads_all=192;     // so many tokens use nearly all experts of a layer
     void many(uint32_t tokens) {
         prepare(tokens);
         const auto c=experts.scratch;
@@ -277,7 +278,7 @@ private:
             attention(c,l,Way::prompt,tokens);
             choose(c,l,Way::prompt,tokens);
             if(l<size.first_expert_layer) continue;
-            experts.finish();
+            experts.finish(tokens>=reads_all && experts.arena.room(l)<size.experts?l:SIZE_MAX);
             if(poll) poll(l);
             experts.apply_many(l,tokens,true);
             if(after) {experts.finish(); after(l); gpu.restart(c);}

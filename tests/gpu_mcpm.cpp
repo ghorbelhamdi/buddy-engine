@@ -642,6 +642,61 @@ static void routers(const Weights& w,char* budget,const char* out) {
     }
     fclose(f);
 }
+// How fast prompts are read, and whether the last states are the same with less memory for experts.
+static void read(const Weights& w,std::span<char*> budgets) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budgets[0]),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    prefer_fast_cores();
+    const auto all=texts();
+    std::vector<Vec> first;
+    for(auto budget:budgets) {
+        arena.resize(memory(budget));
+        arena.fill();
+        for(size_t i=0;i<all.size();i++) {
+            L.cut(0);
+            const auto misses=arena.misses,landed=arena.landed;
+            const double t0=seconds(),read=arena.seconds;
+            L.read(all[i]);
+            const double took=seconds()-t0;
+            const auto q=L.scores();
+            if(first.size()==i) first.emplace_back(q.begin(),q.end());
+            const double n=double(all[i].size());
+            printf("%zu MB, %.0f tokens: %.1f tokens/s, %.2f experts a token, %.2f of them read ahead, waited %.2f s; %s\n",arena.bytes()/1000000,n,n/took,double(arena.misses-misses)/n,
+                   double(arena.landed-landed)/n,arena.seconds-read,std::ranges::equal(first[i],q)?"the same bits":"OTHER SCORES");
+        }
+    }
+}
+// What a step of 1 to 8 tokens takes on real text, the second half of each, with experts to read.
+static void few(const Weights& w,char* budget,float favour) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budget),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    prefer_fast_cores();
+    experts.favour(favour);
+    arena.fill();
+    const auto all=texts();
+    for(int round=0;round<2;round++) for(size_t n:{1,2,3,4,5,6,8}) {
+        double took=0;
+        size_t steps=0;
+        const auto halts=experts.halts;
+        for(auto& ids:all) {
+            const size_t half=ids.size()/2;
+            L.cut(0);
+            L.read(std::span(ids).first(half));
+            for(size_t at=half;at+n<=std::min(ids.size(),half+96);at+=n,steps++) {
+                const auto part=std::span(ids).subspan(at,n);
+                const double t0=seconds();
+                if(n==1) L.read(part); else L.read_few(part);
+                for(size_t i=0;i<n;i++) L.scores(i);
+                took+=seconds()-t0;
+            }
+        }
+        printf("%zu together: %.1f ms a step, %.1f halts\n",n,1000*took/double(steps),double(experts.halts-halts)/double(steps));
+    }
+}
 // The output head against the whole matrix, for every N-th token of all texts.
 static void head(const Weights& w,char* budget,size_t every) {
     Device gpu;
@@ -760,6 +815,8 @@ int main(int argc,char** argv) try {
     else if(what=="routers" && argc==5) routers(w,argv[3],argv[4]);
     else if(what=="answers" && argc==6) answers(w,argv[3],std::strtoul(argv[4],nullptr,10),argv[5]);
     else if(what=="head" && argc==5) head(w,argv[3],std::strtoul(argv[4],nullptr,10));
+    else if(what=="few" && argc==5) few(w,argv[3],std::strtof(argv[4],nullptr));
+    else if(what=="read" && argc>3) read(w,{argv+3,size_t(argc-3)});
     else if(what=="states" && argc==5) last_states(w,argv[3],argv[4]);
     else if(what=="favour" && argc>4) favour(w,argv[3],{argv+4,size_t(argc-4)});
     else throw std::runtime_error("unknown test");
