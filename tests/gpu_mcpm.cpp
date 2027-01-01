@@ -192,21 +192,24 @@ static void row_back(const uint8_t* slot,size_t across,size_t row,uint8_t* to) {
         }
     }
 }
+static void same_numbers(const Weights& w,const Arena& arena,size_t layer,uint32_t id) {
+    for(auto part:{Part::gate,Part::up,Part::down}) {
+        const auto file=w.expert(layer,id,part).data;
+        const size_t across=part==Part::down?2:8;
+        uint8_t back[880];
+        for(size_t r=0;r<Slot::blocks/across;r++) {
+            row_back(arena.bytes_of(layer,id,part),across,r,back);
+            require(!std::memcmp(back,file.data()+110*across*r,110*across),"an expert's numbers are not the file's");
+        }
+    }
+}
 static void bytes(const Weights& w,Device& gpu,Arena& arena,std::mt19937& rng) {
     auto& s=w.sizes;
     for(int n=0;n<50;n++) {
         const auto layer=s.first_expert_layer+rng()%(s.layers-s.first_expert_layer);
         const auto id=uint32_t(rng()%s.experts);
         if(const auto moved=arena.need(layer,{&id,1})) {gpu.submit({&moved,1}); gpu.wait();}
-        for(auto part:{Part::gate,Part::up,Part::down}) {
-            const auto file=w.expert(layer,id,part).data;
-            const size_t across=part==Part::down?2:8;
-            uint8_t back[880];
-            for(size_t r=0;r<Slot::blocks/across;r++) {
-                row_back(arena.bytes_of(layer,id,part),across,r,back);
-                require(!std::memcmp(back,file.data()+110*across*r,110*across),"an expert's numbers are not the file's");
-            }
-        }
+        same_numbers(w,arena,layer,id);
     }
     printf("50 experts have the file's numbers\n");
 }
@@ -498,6 +501,20 @@ static void whole(const Weights& w) {
             if(less) printf("%u tokens in one step, %llu halts: the same bits\n",few,(unsigned long long)(experts.halts-stops));
         }
     }
+    // experts in memory first, the missing ones read beside the GPU's work: what is in memory is what the file has
+    arena.resize((s.experts>=64?48:16)*(s.layers-s.first_expert_layer)*Arena::group_bytes/Arena::group);
+    experts.favour(1);
+    for(int round=0;round<2;round++) {
+        const auto halts=experts.halts,landed=arena.landed;
+        one_by_one();
+        if(arena.room()>=32) for(size_t i=0;i+before+2<=all.size() && i<40;i+=2) {L.cut(before+i); L.read_few(all.subspan(before+i,2));}
+        size_t n=0;
+        for(size_t l=s.first_expert_layer;l<s.layers;l++) for(uint32_t e=0;e<s.experts;e++)
+            if(arena.holds(l,e) && (s.experts<=32 || (l+e)%16==0)) {same_numbers(w,arena,l,e); ++n;}
+        printf("experts in memory first: %llu halts, %llu experts read beside, %zu compared with the file\n",(unsigned long long)(experts.halts-halts),(unsigned long long)(arena.landed-landed),n);
+        require(arena.landed>landed || arena.room()>=s.experts,"no expert was read beside the GPU's work");
+    }
+    experts.favour(0);
     arena.resize(SIZE_MAX);
     printf("MiniCPM5 on the GPU passed.\n");
 }
@@ -641,6 +658,53 @@ static void routers(const Weights& w,char* budget,const char* out) {
         }
     }
     fclose(f);
+}
+// A long answer under the heat limit: N tokens one by one, a pause at 53 C.
+static double skin() {
+    static const std::string path=[] {
+        for(int i=0;i<250;i++) {
+            const auto base="/sys/class/thermal/thermal_zone"+std::to_string(i)+"/";
+            std::ifstream f(base+"type");
+            std::string name;
+            if(f>>name && name=="skin-msm-therm") return base+"temp";
+        }
+        throw std::runtime_error("no skin sensor");
+    }();
+    std::ifstream f(path);
+    double t=0;
+    f>>t;
+    return t/1000;
+}
+static void heat(const Weights& w,char* budget,size_t n,float favour,double resume) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budget),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    prefer_fast_cores();
+    experts.favour(favour);
+    arena.fill();
+    const auto ids=texts()[0];
+    L.read(std::span(ids).first(300));
+    const double begin=seconds(),c0=double(clock())/CLOCKS_PER_SEC,t0=skin();
+    double paused=0,hot=0;
+    size_t pauses=0;
+    for(size_t i=0;i<n;i++) {
+        const double now=skin();
+        hot=std::max(hot,now);
+        if(now>=53) {
+            ++pauses;
+            const double p=seconds();
+            while(skin()>resume) usleep(250000);
+            paused+=seconds()-p;
+        }
+        if(300+i%1700==300) L.cut(300);
+        L.read(std::span(ids).subspan(300+i%1700,1));
+        L.scores();
+        if(i%16==15) arena.balance();
+        if((i+1)%300==0) printf("%zu tokens, %.0f s, %zu pauses, %.1f C\n",i+1,seconds()-begin,pauses,now);
+    }
+    const double all=seconds()-begin;
+    printf("favour %.1f, goes on at %.1f: %zu tokens in %.1f s = %.1f tokens/s; without the %zu pauses (%.0f s) %.1f; started at %.1f C, hottest %.1f; CPU %.1f ms a token\n",double(favour),resume,n,all,double(n)/all,pauses,paused,double(n)/(all-paused),t0,hot,1000*(double(clock())/CLOCKS_PER_SEC-c0)/double(n));
 }
 // How fast prompts are read, and whether the last states are the same with less memory for experts.
 static void read(const Weights& w,std::span<char*> budgets) {
@@ -817,6 +881,7 @@ int main(int argc,char** argv) try {
     else if(what=="head" && argc==5) head(w,argv[3],std::strtoul(argv[4],nullptr,10));
     else if(what=="few" && argc==5) few(w,argv[3],std::strtof(argv[4],nullptr));
     else if(what=="read" && argc>3) read(w,{argv+3,size_t(argc-3)});
+    else if(what=="heat" && argc==7) heat(w,argv[3],std::strtoul(argv[4],nullptr,10),std::strtof(argv[5],nullptr),std::atof(argv[6]));
     else if(what=="states" && argc==5) last_states(w,argv[3],argv[4]);
     else if(what=="favour" && argc>4) favour(w,argv[3],{argv+4,size_t(argc-4)});
     else throw std::runtime_error("unknown test");
