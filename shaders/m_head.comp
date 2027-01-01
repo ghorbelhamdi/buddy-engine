@@ -18,13 +18,17 @@ layout(set=0,binding=3,std430) readonly buffer XLb { ivec4 XL[]; };
 layout(set=0,binding=4,std430) readonly buffer Hb { float H[]; };   // the same inputs as floats
 layout(set=0,binding=5,std430) readonly buffer Lb { uint LARGE[]; };
 layout(set=0,binding=6,std430) writeonly buffer Yb { float Y[]; };
+layout(set=0,binding=7,std430) buffer Tb { uint TOP[]; };         // [token] the best score, as a number in the same order
 layout(push_constant) uniform P { uint words; uint tokens; } p;
 #define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
 shared float large[NC][32];
+shared uint top[NC];
+uint ordered(float f) { uint u = floatBitsToUint(f); return f < 0.0 ? ~u : u | 0x80000000u; }
 void main() {
     uint lane = gl_LocalInvocationID.x, token = gl_WorkGroupID.y * NC, x[NC];
     EACH(t) {
         x[t] = min(token + t, p.tokens - 1u);
+        if (lane == 0u) top[t] = 0u;
         if (lane < 32u) large[t][lane] = H[x[t] * 2048u + LARGE[lane]];
     }
     barrier();
@@ -55,5 +59,10 @@ void main() {
             EACH(t) { uint at = 16u * k + 4u * i; sum[t] += dot(e, vec4(large[t][at], large[t][at + 1u], large[t][at + 2u], large[t][at + 3u])); }
         }
     }
-    EACH(t) if (token + t < p.tokens) Y[(token + t) * p.words + gl_WorkGroupID.x * WORDS + lane] = sum[t];
+    EACH(t) if (token + t < p.tokens) {
+        Y[(token + t) * p.words + gl_WorkGroupID.x * WORDS + lane] = sum[t];
+        atomicMax(top[t], ordered(sum[t]));
+    }
+    barrier();
+    EACH(t) if (lane == 0u && token + t < p.tokens) atomicMax(TOP[token + t], top[t]);
 }

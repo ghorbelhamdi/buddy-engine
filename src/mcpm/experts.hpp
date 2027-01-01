@@ -35,7 +35,7 @@ private:
     friend struct LayersProbe;
     static constexpr uint32_t width=2048,used=16,hidden=512,record=3*used,late_mark=1u<<31;   // record: places, weights, experts of a token
     // Every dispatch size of a step of one token, the whole model's (layers.hpp): a halt clears them all.
-    enum Step : uint32_t {once,scores_step,gate_up_step,down_step,rows256,rows512,rows2048,rows4096,rows8192,heads,split_step,vocabulary,steps,most_sizes=48};
+    enum Step : uint32_t {once,scores_step,gate_up_step,down_step,rows256,rows512,rows2048,rows4096,rows8192,heads,split_step,vocabulary,some_words,steps,most_sizes=48};
     using Counts=std::array<uint32_t,3>;
     struct NormPush {float epsilon; uint32_t plain;};
     struct RoutePush {uint32_t layer,experts; float scale; uint32_t sizes;};
@@ -263,7 +263,7 @@ public:
 
     Experts(Device& g,const Weights& w,Arena& a):gpu(g),size(w.sizes),first(size.first_expert_layer),
         counts{{{1,1,1},{uint32_t(size.experts+3)/4,1,1},{hidden/128,used,1},{width/128,1,1},{2,1,1},{4,1,1},{16,1,1},{32,1,1},{64,1,1},
-                {uint32_t(size.heads),1,1},{2,1,1},{uint32_t(size.vocabulary)/128,1,1}}},arena(a) {
+                {uint32_t(size.heads),1,1},{2,1,1},{uint32_t(size.vocabulary)/128,1,1},{uint32_t(size.vocabulary)/1024,1,1}}},arena(a) {
         norm=gpu.kernel(spv::spv_m_norm,6,8);
         score=gpu.kernel(spv::spv_m_score,3,12);
         score_many=gpu.kernel(spv::spv_m_score_many,3,12);

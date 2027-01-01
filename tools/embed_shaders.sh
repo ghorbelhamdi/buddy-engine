@@ -90,3 +90,9 @@ own dense4_four_few m_dense -DBITS=4 -DNC=4u -DPARTS=2
 own dense6_four_few m_dense -DBITS=6 -DNC=4u -DPARTS=2
 own dense4_many m_dense -DBITS=4 -DNC=8u -DNR=2u
 own dense6_many m_dense -DBITS=6 -DNC=4u -DNR=2u
+# the output: rough scores for one state or up to four a workgroup, the best words, their exact scores
+own head1 m_head
+own head4 m_head -DNC=4u
+own head_count m_head_count
+own head_pick m_head_pick
+own head_exact m_head_exact

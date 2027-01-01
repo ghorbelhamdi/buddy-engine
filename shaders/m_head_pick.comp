@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// The words whose rough score is not far behind the best one, at least FEWEST of them and no more than the list takes, and
+// how many workgroups m_head_exact.comp needs.
+#define LEVELS 64u       // (m_head_count.comp)
+#define FEWEST 768u
+#define MOST 8192u       // (src/mcpm/head.hpp)
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Yb { float Y[]; };
+layout(set=0,binding=1,std430) readonly buffer Tb { uint TOP[]; };      // [token], as an ordered number
+layout(set=0,binding=2,std430) writeonly buffer Lb { uint LIST[]; };    // [token][MOST]
+layout(set=0,binding=3,std430) buffer Cb { uint COUNT[]; };             // [token]
+layout(set=0,binding=4,std430) buffer Sb { uint SIZE[]; };              // [token], three each
+layout(set=0,binding=5,std430) readonly buffer Nb { uint LEVEL[]; };
+layout(push_constant) uniform P { uint words; uint tokens; float behind; } p;
+shared uint limit;       // in levels behind the best
+void main() {
+    uint t = gl_WorkGroupID.y, i = gl_GlobalInvocationID.x, k = TOP[t];
+    float top = uintBitsToFloat((k & 0x80000000u) != 0u ? k & 0x7fffffffu : ~k);
+    if (gl_LocalInvocationID.x == 0u) {
+        uint n = 0u, l = 0u;
+        for (; l < LEVELS; l++) {
+            uint more = n + 8u * LEVEL[t * LEVELS + l];   // (every eighth was counted)
+            if (more > MOST * 5u / 8u || (n >= FEWEST && float(l) >= 2.0 * p.behind)) break;
+            n = more;
+        }
+        limit = l;
+    }
+    barrier();
+    if (2.0 * (top - Y[t * p.words + i]) >= float(max(limit, 1u))) return;
+    uint at = atomicAdd(COUNT[t], 1u);
+    if (at >= MOST) return;
+    LIST[t * MOST + at] = i;
+    atomicMax(SIZE[3u * t], at / 128u + 1u);
+}

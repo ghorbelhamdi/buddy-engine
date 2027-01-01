@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// How many words are how far behind the best one, in halves of a score, in every eighth workgroup of them: for the limit in m_head_pick.comp.
+#define LEVELS 64u
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Yb { float Y[]; };
+layout(set=0,binding=1,std430) readonly buffer Tb { uint TOP[]; };
+layout(set=0,binding=2,std430) buffer Nb { uint LEVEL[]; };             // [token][LEVELS]
+layout(push_constant) uniform P { uint words; uint tokens; } p;
+shared uint n[LEVELS];
+void main() {
+    uint t = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x, k = TOP[t];
+    if (lane < LEVELS) n[lane] = 0u;
+    barrier();
+    float top = uintBitsToFloat((k & 0x80000000u) != 0u ? k & 0x7fffffffu : ~k);
+    float level = 2.0 * (top - Y[t * p.words + gl_WorkGroupID.x * 8u * 128u + lane]);
+    if (level < float(LEVELS)) atomicAdd(n[uint(max(level, 0.0))], 1u);
+    barrier();
+    if (lane < LEVELS && n[lane] != 0u) atomicAdd(LEVEL[t * LEVELS + lane], n[lane]);
+}

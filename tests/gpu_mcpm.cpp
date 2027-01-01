@@ -100,6 +100,7 @@ struct LayersProbe {
         const int runs=20;
         for(int r=-4;r<runs;r++) {
             L.experts.restore();
+            L.head->reset();
             L.gpu.submit({&c,1});
             L.gpu.wait();
             const auto t=L.gpu.milliseconds(count);
@@ -113,7 +114,26 @@ struct LayersProbe {
         for(size_t i=0;i<n;i++) printf(" %s %.2f;",names[i],part[i]/runs);
         printf(" layer 0 %.2f; output %.2f; all %.2f\n",part[n]/runs,part[n+1]/runs,part[n+2]/runs);
     }
-    static void output(Layers& L) {L.fine.fill(false); 
+    // The scores of every word from the matrix as it is in the file, with the inputs of the last output, less their mean.
+    static Vec all_scores(Layers& L,const Tensor& t) {
+        const auto x=L.experts.x.as<int8_t>();
+        const auto xs=L.experts.xs.as<float>(),h=L.experts.h.as<float>(),mean=L.head->mean.as<float>();
+        Vec in(2048),out(t.dim[1]);
+        for(size_t i=0;i<2048;i++) in[i]=float(x[i])*xs[i/32];
+        float common=0;
+        for(size_t i=0;i<2048;i++) common+=h[i]*mean[i];
+        workers().parallel(out.size(),[&](size_t from,size_t to) {
+            Vec row(2048);
+            for(size_t w=from;w<to;w++) {
+                unpack6(t.data.data()+w*1680,row);
+                float s=0;
+                for(size_t i=0;i<2048;i++) s+=row[i]*in[i];
+                out[w]=s-common;
+            }
+        });
+        return out;
+    }
+    static void output(Layers& L) {L.head->reset();
         L.experts.restore();
         L.gpu.submit({&L.finish,1});
         L.gpu.wait();
@@ -659,6 +679,32 @@ static void routers(const Weights& w,char* budget,const char* out) {
     }
     fclose(f);
 }
+// Where a token's time goes while writing: the GPU with what is beside it, and the exact scores.
+static void split(const Weights& w,std::span<char*> budgets) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budgets[0]),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    prefer_fast_cores();
+    experts.favour(0.4f);
+    const auto ids=texts()[0];
+    for(auto budget:budgets) {
+        arena.resize(memory(budget));
+        arena.fill();
+        L.cut(0);
+        L.read(std::span(ids).first(400));
+        std::vector<double> a,b;
+        for(size_t t=400;t<600;t++) {
+            const double t0=seconds();
+            L.read(std::span(ids).subspan(t,1));
+            const double t1=seconds();
+            L.scores();
+            a.push_back(1000*(t1-t0)); b.push_back(1000*(seconds()-t1));
+        }
+        const auto at=[](std::vector<double> v,double q) {std::ranges::sort(v); return v[size_t(q*double(v.size()-1))];};
+        printf("%zu MB: step median %.1f, 90%% %.1f ms; exact scores median %.2f, 90%% %.2f ms; free %.0f MB\n",arena.bytes()/1000000,at(a,.5),at(a,.9),at(b,.5),at(b,.9),available());
+    }
+}
 // A long answer under the heat limit: N tokens one by one, a pause at 53 C.
 static double skin() {
     static const std::string path=[] {
@@ -785,7 +831,7 @@ static void head(const Weights& w,char* budget,size_t every) {
                 const auto q=L.scores();
                 const double t2=seconds();
                 const Vec got(q.begin(),q.end());
-                const auto p=L.exact_scores();
+                const auto p=LayersProbe::all_scores(L,w.at("output.weight"));
                 const auto top=[](auto v) {return size_t(std::ranges::max_element(v)-v.begin());};
                 const auto base=[&](auto v) {double a=0,m=v[top(v)]; for(float i:v) a+=std::exp(double(i)-m); return m+std::log(a);};
                 const double a=base(p),b=base(std::span(got));
@@ -882,6 +928,7 @@ int main(int argc,char** argv) try {
     else if(what=="few" && argc==5) few(w,argv[3],std::strtof(argv[4],nullptr));
     else if(what=="read" && argc>3) read(w,{argv+3,size_t(argc-3)});
     else if(what=="heat" && argc==7) heat(w,argv[3],std::strtoul(argv[4],nullptr,10),std::strtof(argv[5],nullptr),std::atof(argv[6]));
+    else if(what=="split" && argc>3) split(w,{argv+3,size_t(argc-3)});
     else if(what=="states" && argc==5) last_states(w,argv[3],argv[4]);
     else if(what=="favour" && argc>4) favour(w,argv[3],{argv+4,size_t(argc-4)});
     else throw std::runtime_error("unknown test");

@@ -61,7 +61,6 @@ private:
     Device::Buffer at,turn,queries,gates,new_keys,new_values,halves,o,os,ol,s,ss,sl,output_norm;
     std::vector<Layer> layers;
     std::unique_ptr<Head> head;
-    std::array<bool,Experts::few> fine{};     // whose best scores are exact
     VkDescriptorSet to_merge{},to_silu{},to_output_norm{};
     VkCommandBuffer whole{},whole_scored{},finish{};   // one token: all layers; those and the output; the output
     std::vector<Device::Piece> pieces;
@@ -207,7 +206,10 @@ private:
     }
     void scored(VkCommandBuffer c,Way way,uint32_t tokens) {
         normed(c,to_output_norm,way,tokens);
-        head->score(c,tokens,[&](uint32_t x,uint32_t y) {go(c,way,Step::vocabulary,x,y);});
+        head->score(c,tokens,[&](uint32_t x,uint32_t y) {
+            if(x) go(c,way,Step::vocabulary,x,y);
+            else go(c,way,Step::some_words,uint32_t(size.vocabulary)/1024,y);
+        });
     }
     const Few& steps_for(uint32_t tokens) {
         auto& f=few.at(tokens);
@@ -260,6 +262,7 @@ private:
     // One token, whose state is in place, through all layers, and through the output if that is asked for.
     void one(bool score) {
         prepare(1);
+        head->reset();
         experts.counts[Step::split_step]={2,uint32_t(length/128+1),1};
         experts.run({score?&whole_scored:&whole,1},size.first_expert_layer,size.layers,[&](size_t l) {return layers[l].early;},
                     [&](size_t l,auto& next) {
@@ -288,6 +291,7 @@ private:
     // A few tokens in one submission, the scores of all of them included.
     void several(uint32_t tokens) {
         prepare(tokens);
+        head->reset();
         const auto& f=steps_for(tokens);
         few[tokens].sizes[0][1]=uint32_t((length+tokens-1)/128+1);
         experts.run_few(f.whole,f.sizes,tokens,[&](size_t l,auto& next) {
@@ -415,12 +419,7 @@ public:
     Layers(const Layers&)=delete;
 
     // The scores of the next token; after read_few, of the token after each of them.
-    std::span<const float> scores(size_t i=0) {
-        if(!fine.at(i)) head->refine(i);
-        fine[i]=true;
-        return head->scores.as<float>().subspan(i*size.vocabulary,size.vocabulary);
-    }
-    std::span<const float> exact_scores() {return head->refine(0,true);}   // (tests)
+    std::span<const float> scores(size_t i=0) const {return head->scores.as<float>().subspan(i*size.vocabulary,size.vocabulary);}
     size_t weight_bytes=0;
 
     static size_t piece_bytes(const Sizes& s) {return 2*s.layers*grown*key_bytes;}
@@ -460,13 +459,11 @@ public:
     void read_few(std::span<const uint32_t> ids) {
         require(ids.size()>=2 && ids.size()<=most_few && ids.size()<=context-length,"no such step");
         embed(ids);
-        fine.fill(false);
         several(uint32_t(ids.size()));
         length+=ids.size();
     }
     // Reads tokens after those that are there. With score, `scores` then holds the next token's.
     void read(std::span<const uint32_t> ids,bool score=true) {
-        fine.fill(false);
         require(!ids.empty() && ids.size()<=context-length,"no tokens, or more than the context holds");
         while(!ids.empty()) {
             const auto part=ids.first(std::min(together,ids.size()));
@@ -478,6 +475,7 @@ public:
                 many(uint32_t(part.size()));
                 if(last) {
                     std::memmove(experts.state.data,experts.state.data+(part.size()-1)*width*4,width*4);
+                    head->reset();
                     experts.restore();
                     gpu.submit({&finish,1});
                     gpu.wait();
