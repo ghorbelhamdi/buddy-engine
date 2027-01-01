@@ -2,6 +2,7 @@
 #pragma once
 #include "dense.hpp"
 #include "experts.hpp"
+#include "head.hpp"
 
 namespace buddy::mcpm {
 namespace spv {
@@ -59,7 +60,8 @@ private:
     Device::Kernel dense[2][kinds],prep,split,merge,silu;
     Device::Buffer at,turn,queries,gates,new_keys,new_values,halves,o,os,ol,s,ss,sl,output_norm;
     std::vector<Layer> layers;
-    Dense output;
+    std::unique_ptr<Head> head;
+    std::array<bool,Experts::few> fine{};     // whose best scores are exact
     VkDescriptorSet to_merge{},to_silu{},to_output_norm{};
     VkCommandBuffer whole{},whole_scored{},finish{};   // one token: all layers; those and the output; the output
     std::vector<Device::Piece> pieces;
@@ -205,7 +207,7 @@ private:
     }
     void scored(VkCommandBuffer c,Way way,uint32_t tokens) {
         normed(c,to_output_norm,way,tokens);
-        times(c,output,way,tokens,false,0,uint32_t(size.vocabulary));
+        head->score(c,tokens,[&](uint32_t x,uint32_t y) {go(c,way,Step::vocabulary,x,y);});
     }
     const Few& steps_for(uint32_t tokens) {
         auto& f=few.at(tokens);
@@ -278,6 +280,7 @@ private:
             experts.finish();
             if(poll) poll(l);
             experts.apply_many(l,tokens,true);
+            if(after) {experts.finish(); after(l); gpu.restart(c);}
         }
         experts.finish();
     }
@@ -293,6 +296,7 @@ private:
     }
 public:
     std::function<void(size_t)> poll;        // between the layers of many tokens, with the layer's number; it may throw, and nothing was read
+    std::function<void(size_t)> after;       // (tests) behind each layer with experts, of many tokens
     size_t length=0;                         // tokens whose keys and values are there
     const size_t context;                    // most of them
 
@@ -329,7 +333,6 @@ public:
         s=gpu.buffer(T*size.dense);
         ss=gpu.buffer(T*size.dense/32*4);
         sl=gpu.buffer(T*size.dense/32*4);
-        scores=gpu.buffer(most_few*size.vocabulary*4);
         to_merge=gpu.set(merge,{&experts.parts,&gates,&at,&o,&os,&ol});
         to_silu=gpu.set(silu,{&experts.parts,&s,&ss,&sl});
         const auto floats=[&](const Tensor& t) {
@@ -389,7 +392,7 @@ public:
         }
         output_norm=floats(w.at("output_norm.weight"));
         to_output_norm=gpu.set(experts.norm,{&experts.state,&output_norm,&experts.h,&experts.x,&experts.xs,&experts.xl});
-        output=matrix(w.at("output.weight"),Step::vocabulary,x,scores);
+        head=std::make_unique<Head>(gpu,w.at("output.weight"),experts.x,experts.xs,experts.xl,experts.h);
         finish=recorded([&](auto c) {scored(c,Way::one,1);});
         // (one large command buffer: each one adds to the time a submission takes)
         for(bool score:{false,true}) (score?whole_scored:whole)=recorded([&](auto c) {
@@ -410,7 +413,13 @@ public:
     }
     Layers(const Layers&)=delete;
 
-    Device::Buffer scores;                   // of the next token; after read_few, of the token after each of them
+    // The scores of the next token; after read_few, of the token after each of them.
+    std::span<const float> scores(size_t i=0) {
+        if(!fine.at(i)) head->refine(i);
+        fine[i]=true;
+        return head->scores.as<float>().subspan(i*size.vocabulary,size.vocabulary);
+    }
+    std::span<const float> exact_scores() {return head->refine(0,true);}   // (tests)
     size_t weight_bytes=0;
 
     static size_t piece_bytes(const Sizes& s) {return 2*s.layers*grown*key_bytes;}
@@ -450,11 +459,13 @@ public:
     void read_few(std::span<const uint32_t> ids) {
         require(ids.size()>=2 && ids.size()<=most_few && ids.size()<=context-length,"no such step");
         embed(ids);
+        fine.fill(false);
         several(uint32_t(ids.size()));
         length+=ids.size();
     }
     // Reads tokens after those that are there. With score, `scores` then holds the next token's.
     void read(std::span<const uint32_t> ids,bool score=true) {
+        fine.fill(false);
         require(!ids.empty() && ids.size()<=context-length,"no tokens, or more than the context holds");
         while(!ids.empty()) {
             const auto part=ids.first(std::min(together,ids.size()));

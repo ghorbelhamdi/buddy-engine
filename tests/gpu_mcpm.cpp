@@ -113,7 +113,7 @@ struct LayersProbe {
         for(size_t i=0;i<n;i++) printf(" %s %.2f;",names[i],part[i]/runs);
         printf(" layer 0 %.2f; output %.2f; all %.2f\n",part[n]/runs,part[n+1]/runs,part[n+2]/runs);
     }
-    static void output(Layers& L) {
+    static void output(Layers& L) {L.fine.fill(false); 
         L.experts.restore();
         L.gpu.submit({&L.finish,1});
         L.gpu.wait();
@@ -439,7 +439,7 @@ static void whole(const Weights& w) {
     const std::span<const uint32_t> all(ids);
     constexpr size_t before=1015;            // (the next tokens cross into another block of 128, and another piece of the keys' memory)
     const auto scores=[&](size_t i) {
-        const auto x=L.scores.as<float>().subspan(i*s.vocabulary,s.vocabulary);
+        const auto x=L.scores(i);
         return Vec(x.begin(),x.end());
     };
     const auto one_by_one=[&] {
@@ -457,7 +457,6 @@ static void whole(const Weights& w) {
         for(size_t i=0;i<n;i++) worst=std::max(worst,difference(scores(i),want[3+i]));
     }
     L.cut(before);
-    std::ranges::fill(L.scores.as<float>(),0.f);
     L.read(all.subspan(before,16));
     const double together=difference(scores(0),want.back());
     printf("2 to 8 tokens in one step: scores within %.2g of one by one; 16 together: %.2g\n",worst,together);
@@ -542,7 +541,7 @@ static void loss(const Weights& w,std::span<char*> budgets) {
                         std::copy_n(states.begin()+long(t*2048),2048,LayersProbe::states(L).begin());
                         LayersProbe::output(L);
                     }
-                    const auto q=L.scores.as<float>().first(w.sizes.vocabulary);
+                    const auto q=L.scores();
                     const double top=*std::ranges::max_element(q);
                     double total=0;
                     for(auto a:q) total+=std::exp(a-top);
@@ -596,7 +595,7 @@ static void favour(const Weights& w,char* budget,std::span<char*> values) {
                 if((t-half)%16==15 && !std::getenv("NOBAL")) arena.balance();
                 balancing+=seconds()-t1;
                 low=std::min(low,available());
-                const auto q=L.scores.as<float>().first(w.sizes.vocabulary);
+                const auto q=L.scores();
                 const double top=*std::ranges::max_element(q);
                 double total=0;
                 for(auto a:q) total+=std::exp(a-top);
@@ -648,6 +647,109 @@ static void routers(const Weights& w,char* budget,const char* out) {
     }
     fclose(f);
 }
+// The output head against the whole matrix, for every N-th token of all texts.
+static void head(const Weights& w,char* budget,size_t every) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budget),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    prefer_fast_cores();
+    for(auto& ids:texts()) {
+        L.cut(0);
+        size_t n=0,same=0;
+        double moved=0,worst=0,fine=0,rough=0,twenty=0;
+        for(size_t at=0;at<ids.size();) {
+            const auto part=std::span(ids).subspan(at,std::min<size_t>(512,ids.size()-at));
+            L.read(part,false);
+            const auto x=LayersProbe::states(L);
+            const Vec states(x.begin(),x.begin()+long(part.size()*2048));
+            for(size_t t=0;t<part.size();t+=every,n++) {
+                std::copy_n(states.begin()+long(t*2048),2048,x.begin());
+                const double t0=seconds();
+                LayersProbe::output(L);
+                const double t1=seconds();
+                const auto q=L.scores();
+                const double t2=seconds();
+                const Vec got(q.begin(),q.end());
+                const auto p=L.exact_scores();
+                const auto top=[](auto v) {return size_t(std::ranges::max_element(v)-v.begin());};
+                const auto base=[&](auto v) {double a=0,m=v[top(v)]; for(float i:v) a+=std::exp(double(i)-m); return m+std::log(a);};
+                const double a=base(p),b=base(std::span(got));
+                double kl=0;
+                size_t in=0;
+                Vec order(p.begin(),p.end()),other=got;
+                std::nth_element(order.begin(),order.begin()+19,order.end(),std::greater{});
+                std::nth_element(other.begin(),other.begin()+19,other.end(),std::greater{});
+                for(size_t i=0;i<p.size();i++) {kl+=std::exp(p[i]-a)*((p[i]-a)-(got[i]-b)); in+=p[i]>=order[19] && got[i]>=other[19];}
+                moved+=kl; worst=std::max(worst,kl); same+=top(p)==top(std::span(got)); twenty+=double(in)/20;
+                rough+=t1-t0; fine+=t2-t1;
+            }
+            at+=part.size();
+        }
+        printf("%zu states: best word the same %.2f%%, best 20 %.2f%%, moved %.5f, at most %.4f; %.2f ms GPU, %.2f ms CPU\n",n,100*double(same)/double(n),100*twenty/double(n),moved/double(n),worst,1000*rough/double(n),1000*fine/double(n));
+    }
+}
+// The states behind the last layer, for all texts read together.
+static void last_states(const Weights& w,char* budget,const char* out) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budget),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    FILE* f=fopen(out,"wb");
+    for(auto& ids:texts()) {
+        L.cut(0);
+        for(size_t at=0;at<ids.size();) {
+            const auto part=std::span(ids).subspan(at,std::min<size_t>(512,ids.size()-at));
+            L.read(part,false);
+            const auto x=LayersProbe::states(L).first(part.size()*2048);
+            fwrite(x.data(),4,x.size(),f);
+            at+=part.size();
+        }
+    }
+    fclose(f);
+}
+// Goes on with every text, greedily, for up to N tokens; prints all tokens; writes the states behind layers 1, 7, 13, 19
+// and 25 of all tokens, layer after layer, to a file: for each text the number of tokens, of those given, then floats.
+static void answers(const Weights& w,char* budget,size_t most,const char* out) {
+    Device gpu;
+    Arena arena(gpu,w,memory(budget),8);
+    Experts experts(gpu,w,arena);
+    Layers L(gpu,w,experts,32768);
+    FILE* f=fopen(out,"wb");
+    for(auto ids:texts()) {
+        const uint32_t given=uint32_t(ids.size());
+        arena.fill();
+        L.cut(0);
+        L.read(ids);
+        for(size_t i=0;i<most;i++) {
+            const auto q=L.scores();
+            ids.push_back(uint32_t(std::ranges::max_element(q)-q.begin()));
+            if(ids.back()==130073 || ids.back()==1) break;
+            L.read(std::span(ids).last(1));
+        }
+        for(auto i:ids) printf("%u ",i);
+        printf("\n");
+        const uint32_t n=uint32_t(ids.size());
+        fwrite(&n,4,1,f); fwrite(&given,4,1,f);
+        std::array<Vec,5> kept;
+        L.cut(0);
+        size_t part=0;
+        L.after=[&](size_t l) {
+            if(l%6!=1) return;
+            const auto x=LayersProbe::states(L).first(part*2048);
+            auto& k=kept.at(l/6);
+            k.insert(k.end(),x.begin(),x.end());
+        };
+        for(size_t at=0;at<n;at+=part) {
+            part=std::min<size_t>(512,n-at);
+            if(part==1) ids.push_back(0),part=2;        // (the way for one token has no such stops)
+            L.read(std::span(ids).subspan(at,part),false);
+        }
+        L.after={};
+        for(auto& k:kept) fwrite(k.data(),4,size_t(n)*2048,f);
+    }
+    fclose(f);
+}
 int main(int argc,char** argv) try {
     setvbuf(stdout,nullptr,_IOLBF,0);
     require(argc>=3,"usage: gpu_mcpm FILE check|time|steps|layers|whole|loss MIB...");
@@ -661,6 +763,9 @@ int main(int argc,char** argv) try {
     else if(what=="whole") whole(w);
     else if(what=="loss" && argc>3) loss(w,{argv+3,size_t(argc-3)});
     else if(what=="routers" && argc==5) routers(w,argv[3],argv[4]);
+    else if(what=="answers" && argc==6) answers(w,argv[3],std::strtoul(argv[4],nullptr,10),argv[5]);
+    else if(what=="head" && argc==5) head(w,argv[3],std::strtoul(argv[4],nullptr,10));
+    else if(what=="states" && argc==5) last_states(w,argv[3],argv[4]);
     else if(what=="favour" && argc>4) favour(w,argv[3],{argv+4,size_t(argc-4)});
     else throw std::runtime_error("unknown test");
 } catch(const std::exception& e) {

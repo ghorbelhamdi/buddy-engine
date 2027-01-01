@@ -91,7 +91,7 @@ public:
             text.insert(text.end(),part.begin(),part.end());
             if(on_read) on_read(text.size());
         }
-        return layers->scores.as<float>().first(layers->scores.size/sizeof(float)/Layers::most_few);
+        return score?layers->scores():std::span<const float>{};
     }
     // The next tokens after `last`, which was drawn already but not read: at least one, at most `most`, none after `stop`.
     // Where the text repeats itself, what followed last time is read along and kept as far as the model draws it too.
@@ -110,10 +110,9 @@ public:
         layers->read_few(step);
         text.insert(text.end(),step.begin(),step.end());
         struct Scores {
-            std::span<const float> all;
-            size_t each;
-            std::span<const float> operator[](size_t i) const {return all.subspan(i*each,each);}
-        } scores{layers->scores.as<float>(),layers->scores.size/sizeof(float)/Layers::most_few};
+            Layers& layers;
+            std::span<const float> operator[](size_t i) const {return layers.scores(i);}
+        } scores{*layers};
         const size_t guessed=step.size()-1,kept=choose(sampler,scores,std::span(step).subspan(1),stop,out);
         cut(text.size()-(guessed-kept));
         proposed+=guessed;

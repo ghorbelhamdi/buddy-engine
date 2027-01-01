@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// Rough scores of all words for NC states a workgroup (src/mcpm/head.hpp). 128 words lie side by side, a lane each. A word
+// has 16 uvec4 of signs, a bit for each of 2048 weights; then a uvec4: the size of its weights and the scale of what
+// follows; then 2 uvec4 with what 32 of the weights, those for the largest inputs, really are beside that.
+// The bit of weight 32 w + 4 j + b is number 8 b + j of word w.
+#ifndef NC
+#define NC 1u
+#endif
+#define WORDS 128u
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Wb { uvec4 W[]; };
+layout(set=0,binding=1,std430) readonly buffer Xb { ivec4 X[]; };   // [token][64][2]
+layout(set=0,binding=2,std430) readonly buffer XSb { vec4 XS[]; };  // [token][16]
+layout(set=0,binding=3,std430) readonly buffer XLb { ivec4 XL[]; };
+layout(set=0,binding=4,std430) readonly buffer Hb { float H[]; };   // the same inputs as floats
+layout(set=0,binding=5,std430) readonly buffer Lb { uint LARGE[]; };
+layout(set=0,binding=6,std430) writeonly buffer Yb { float Y[]; };
+layout(push_constant) uniform P { uint words; uint tokens; } p;
+#define EACH(t) [[unroll]] for (uint t = 0u; t < NC; t++)
+shared float large[NC][32];
+void main() {
+    uint lane = gl_LocalInvocationID.x, token = gl_WorkGroupID.y * NC, x[NC];
+    EACH(t) {
+        x[t] = min(token + t, p.tokens - 1u);
+        if (lane < 32u) large[t][lane] = H[x[t] * 2048u + LARGE[lane]];
+    }
+    barrier();
+    uint base = gl_WorkGroupID.x * 19u * WORDS + lane;
+    float sum[NC];
+    EACH(t) sum[t] = 0.0;
+    for (uint k = 0u; k < 16u; k++) {
+        uvec4 bits = W[base + k * WORDS];
+        EACH(t) {
+            uint at = x[t] * 128u + k * 8u;
+            ivec4 n = ivec4(0);
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                ivec4 a = X[at + h], b = X[at + 2u + h], c = X[at + 4u + h], d = X[at + 6u + h];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    ivec4 m = ivec4((bits >> (4u * h + j)) & 0x01010101u);
+                    n = ivec4(dotPacked4x8AccSatEXT(m.x, a[j], n.x), dotPacked4x8AccSatEXT(m.y, b[j], n.y), dotPacked4x8AccSatEXT(m.z, c[j], n.z), dotPacked4x8AccSatEXT(m.w, d[j], n.w));
+                }
+            }
+            sum[t] += dot(XS[x[t] * 16u + k], vec4(2 * n - XL[x[t] * 16u + k]));
+        }
+    }
+    vec2 by = uintBitsToFloat(W[base + 16u * WORDS].xy);
+    EACH(t) sum[t] *= by.x;
+    [[unroll]] for (uint k = 0u; k < 2u; k++) {
+        ivec4 v = ivec4(W[base + (17u + k) * WORDS]);
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            vec4 e = by.y * vec4(bitfieldExtract(ivec4(v[i]), 0, 8).x, bitfieldExtract(v[i], 8, 8), bitfieldExtract(v[i], 16, 8), bitfieldExtract(v[i], 24, 8));
+            EACH(t) { uint at = 16u * k + 4u * i; sum[t] += dot(e, vec4(large[t][at], large[t][at + 1u], large[t][at + 2u], large[t][at + 3u])); }
+        }
+    }
+    EACH(t) if (token + t < p.tokens) Y[(token + t) * p.words + gl_WorkGroupID.x * WORDS + lane] = sum[t];
+}
